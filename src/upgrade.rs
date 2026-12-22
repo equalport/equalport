@@ -19,7 +19,7 @@ use crate::chain::{Chain, Failure, Receipt};
 use crate::contract::{Contract, Function};
 use crate::engine::{function_of, News, Outcome, Side, Spec, State};
 use crate::rng::Rng;
-use crate::values::{names_a_token, shape, show, symbols, times, Names, Pool, START};
+use crate::values::{names_a_token, number, numbers, shape, show, symbols, times, Names, Pool, START};
 
 pub const PEOPLE: [&str; 4] = ["alice", "bob", "carol", "dave"];
 const TOKENS: [&str; 2] = ["token_a", "token_b"];
@@ -27,7 +27,7 @@ const DAY: u64 = 86_400;
 /// Reads with more combinations than this are only sampled.
 const READS_PER_FUNCTION: usize = 16;
 /// Accepted starts to choose from, and how many of them are used.
-const STARTS: usize = 12;
+const STARTS: usize = 24;
 const STARTS_USED: usize = 3;
 /// Reads after every step, for all functions together.
 const READS: usize = 400;
@@ -243,7 +243,7 @@ fn find_start(
                     people += 1;
                     ScVal::Address(pool.accounts[(people - 1) % PEOPLE.len()].clone())
                 }
-                None => pool.any(&mut rng, t, name).map_err(|e| format!("{}: {name}: {e}", f.name))?,
+                None => pool.any_or_token(&mut rng, t, name).map_err(|e| format!("{}: {name}: {e}", f.name))?,
             });
         }
         let made = call(&f.name, args.clone(), names);
@@ -307,13 +307,7 @@ impl Plan {
         after: &[String],
         expected: BTreeSet<String>,
     ) -> Result<Self, String> {
-        let with_tokens = old.functions.iter().any(|f| f.inputs.iter().any(|(n, _)| names_a_token(n)))
-            || old.types.values().any(|t| match t {
-                soroban_sdk::xdr::ScSpecEntry::UdtStructV0(s) => {
-                    s.fields.iter().any(|f| names_a_token(&f.name.to_utf8_string_lossy()))
-                }
-                _ => false,
-            });
+        let with_tokens = old.calls_others() || new.calls_others();
         // Addresses are made in a fixed order, so they are the same every time.
         let blank = Chain::new(START, PEOPLE.len());
         let mut names: Names =
@@ -632,7 +626,9 @@ impl Spec for Compare {
         self.0.side(new)
     }
 
-    /// The upgrade comes somewhere in the middle half.
+    /// The upgrade comes early, or somewhere in the middle half. Some contracts,
+    /// such as an auction, are over soon, so half of the histories let no extra
+    /// time pass before it.
     fn sequence(&self, rng: &mut Rng, length: usize) -> Vec<Op> {
         let plan = &self.0;
         let mut pool = pool(&plan.old, &plan.names, &plan.symbols);
@@ -648,32 +644,63 @@ impl Spec for Compare {
         let started = &plan.starts[start];
         let args = started.constructor.iter().chain(started.first.iter().flat_map(|c| &c.args));
         args.for_each(|a| times(a, &mut spans));
+        // The same calls run on the old version while they are made up, because the
+        // best arguments are the values that the contract shows: exactly the
+        // lowest bid, or the whole balance.
+        let world = World::new(&plan.old, started, plan.with_tokens).expect("it started before");
         let mut moments: Vec<u64> = spans.iter().copied().filter(|t| *t >= START).collect();
         spans.retain(|t| (30..START).contains(t));
 
-        let at = length / 4 + rng.below((length / 2).max(1) as u64) as usize;
+        let at = match rng.chance(40) {
+            true => 1 + rng.below(8.min(length as u64 / 2)) as usize,
+            false => length / 4 + rng.below((length / 2).max(1) as u64) as usize,
+        };
+        let calm = rng.chance(50);
         for i in 0..length {
             if i == at {
                 ops.push(Op::Upgrade);
             }
-            if plan.changes.is_empty() || rng.chance(4) {
+            let time_passes = i >= at || !calm;
+            if plan.changes.is_empty() || (time_passes && rng.chance(4)) {
                 let seconds = rng.pick(&[1, 7, 30]) * DAY;
                 now += seconds;
+                world.chain.advance(seconds);
                 ops.push(Op::Wait(seconds));
                 continue;
             }
-            if rng.chance(12) {
+            if time_passes && rng.chance(12) {
                 let soon = now + 10..now + 400 * DAY;
                 let soon: Vec<u64> = moments.iter().copied().filter(|m| soon.contains(m)).collect();
                 if !soon.is_empty() {
                     let time = rng.pick(&soon) + rng.pick(&[0, 1, 2]) - 1;
+                    world.chain.wait_until(time);
                     ops.push(Op::Until(time));
                     now = time - 5;
                 }
             }
             let f = &plan.changes[rng.below(plan.changes.len() as u64) as usize];
-            let call = random_call(&pool, rng, f, &plan.names).expect("it worked before");
+            let mut call = random_call(&pool, rng, f, &plan.names).expect("it worked before");
             now += 5;
+            world.chain.advance(5);
+            if !plan.reads.is_empty() && rng.chance(35) {
+                let read = &plan.reads[rng.below(plan.reads.len() as u64) as usize];
+                let mut shown = vec![];
+                if let Ok(receipt) = world.call(read) {
+                    numbers(&receipt.value, &mut shown);
+                    moments.extend(shown.iter().filter_map(|n| u64::try_from(*n).ok()).filter(|n| *n >= START));
+                }
+                let places: Vec<usize> =
+                    (0..f.inputs.len()).filter(|i| number(&f.inputs[*i].1, 1).is_some()).collect();
+                if !shown.is_empty() && !places.is_empty() {
+                    let place = rng.pick(&places);
+                    let value = rng.pick(&shown).saturating_add(rng.pick(&[0, 0, 0, 1, -1]));
+                    if let Some(value) = number(&f.inputs[place].1, value) {
+                        call.args[place] = value;
+                        call = self::call(&f.name, call.args, &plan.names);
+                    }
+                }
+            }
+            let _ = world.call(&call);
             let mut used = spans.clone();
             call.args.iter().for_each(|a| times(a, &mut used));
             moments.extend(used.iter().map(|t| if *t < START { now + t } else { *t }));

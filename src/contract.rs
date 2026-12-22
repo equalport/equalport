@@ -105,6 +105,12 @@ impl Contract {
         self.functions.iter().find(|f| f.name == name)
     }
 
+    /// Whether it can call other contracts: it imports `call` or `try_call` of
+    /// the host, named `_` and `0` in module `d`.
+    pub fn calls_others(&self) -> bool {
+        self.wasm.windows(5).any(|w| w == b"\x01d\x01_\0" || w == b"\x01d\x010\0")
+    }
+
     pub fn sha256(&self) -> String {
         hex::encode(Sha256::digest(&self.wasm))
     }
