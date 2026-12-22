@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.91"
 description = "Shows what an upgrade changes in the behaviour of a Soroban smart contract"
 license = "Apache-2.0"
+repository = "https://github.com/equalport/equalport"
 keywords = ["soroban", "stellar", "upgrade", "testing", "smart-contracts"]
 categories = ["command-line-utilities", "development-tools::testing"]
 exclude = ["/tests", "/tools", "/.github", "/demo/*/", "/demo/Cargo.*"]

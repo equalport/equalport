@@ -30,7 +30,7 @@ tool looks for first.
 You need [Rust](https://rustup.rs) 1.91 or newer.
 
 ```sh
-cargo install --git https://github.com/OWNER/equalport
+cargo install --git https://github.com/equalport/equalport
 ```
 
 Building takes a few minutes, once.
