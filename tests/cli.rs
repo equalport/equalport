@@ -82,3 +82,36 @@ fn mistakes_of_the_user_are_explained() {
         assert!(text.contains(wanted), "{text}");
     }
 }
+
+#[test]
+fn contracts_of_somebody_else_get_the_right_answer() {
+    let file = |name: &str| format!("{}/tests/upgrades/{name}.wasm", env!("CARGO_MANIFEST_DIR"));
+    for (contract, upgrade, wanted) in [
+        ("escrow", "good", ""),
+        ("escrow", "bad_auth", "release: different signatures"),
+        ("escrow", "bad_deadline", "refund: old error #5, new ok"),
+        ("staking", "good", ""),
+        ("staking", "bad_rounding", "claim: different return value"),
+        ("staking", "bad_migration", "upgrade: different pending, total_staked"),
+        ("registry", "good", ""),
+        ("registry", "bad_enum", "set_status: old error #7, new ok"),
+        ("registry", "bad_storage", "upgrade: different names"),
+        ("subscription", "good", ""),
+        ("subscription", "bad_renewal", "subscribe: different return value"),
+        ("subscription", "bad_refund_price", "cancel: old ok, new error #10"),
+    ] {
+        let (code, text) = equalport(&[&file(&format!("{contract}_v1")), &file(&format!("{contract}_{upgrade}"))]);
+        assert_eq!(code, i32::from(!wanted.is_empty()), "{contract} {upgrade}\n{text}");
+        assert!(text.contains(wanted), "{contract} {upgrade}\n{text}");
+    }
+}
+
+#[test]
+fn a_title_can_be_copied_from_the_report() {
+    let file = temporary("copied.txt");
+    std::fs::write(&file, "1) upgrade: different balance  (seed 18)\n").unwrap();
+    let (_, text) = equalport(&["demo", "--expect", &file]);
+    std::fs::remove_file(file).unwrap();
+    assert!(text.contains("upgrade: different balance  (seen)"), "{text}");
+    assert!(!text.contains("1) upgrade"), "{text}");
+}

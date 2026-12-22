@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::contract::Contract;
-use crate::engine::{function_of, Coverage, Outcome};
+use crate::contract::{members, Contract};
+use crate::engine::{function_of, Coverage, Outcome, ENDED};
 use crate::upgrade::{replaces_code, Plan, Step};
 
 pub struct Finding {
@@ -37,12 +37,12 @@ fn severity(what: &str) -> usize {
     }
 }
 
-fn group(mut findings: Vec<Finding>, lost_reads: &BTreeSet<String>) -> Vec<Group> {
+fn group(mut findings: Vec<Finding>, upgrade_reads: &BTreeSet<String>) -> Vec<Group> {
     // A value that the upgrade itself already changed also differs after later
     // calls. That is the same news again.
     findings.retain(|f| {
         let (function, rest) = f.what.split_once(": different ").unwrap_or(("upgrade", ""));
-        function == "upgrade" || !rest.split(", ").all(|read| lost_reads.contains(read))
+        function == "upgrade" || !rest.split(", ").all(|read| upgrade_reads.contains(read))
     });
     findings.sort_by_key(|f| (severity(&f.what), f.steps.len(), f.what.clone()));
     let mut out: Vec<(String, Vec<Finding>)> = vec![];
@@ -82,36 +82,31 @@ struct Tried {
     cost: Option<[i64; 2]>,
 }
 
+/// What was tried, and how long it took.
+pub struct Tries {
+    pub histories: u64,
+    pub length: usize,
+    pub seed: u64,
+    pub time: Duration,
+}
+
 pub struct Report {
     plan: Plan,
     findings: Vec<Group>,
-    expected: BTreeSet<String>,
     met: BTreeSet<String>,
     tried: BTreeMap<String, Tried>,
+    /// Histories that ended early at a difference that was known.
+    ended: u64,
     interface: Vec<String>,
     skipped: Vec<String>,
-    histories: u64,
-    length: usize,
-    seed: u64,
-    time: Duration,
+    tries: Tries,
 }
 
 const LIMITS: &str = "No difference found is not proof that the upgrade is safe. It means that these random\n\
 histories, on a made-up network, showed none.";
 
 impl Report {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        plan: Plan,
-        coverage: Coverage,
-        findings: Vec<Finding>,
-        expected: BTreeSet<String>,
-        met: BTreeSet<String>,
-        histories: u64,
-        length: usize,
-        seed: u64,
-        time: Duration,
-    ) -> Self {
+    pub fn new(plan: Plan, coverage: Coverage, findings: Vec<Finding>, tries: Tries) -> Self {
         let cost = plan.cost.lock().expect("no panic while counting").clone();
         let mut tried = BTreeMap::new();
         for f in &plan.changes {
@@ -129,15 +124,16 @@ impl Report {
             );
         }
         let (interface, skipped) = (interface(&plan.old, &plan.new), skipped(&plan));
-        let findings = group(findings, &plan.lost_reads);
-        Self { plan, findings, expected, met, tried, interface, skipped, histories, length, seed, time }
+        let ended = coverage.iter().filter(|((kind, _), _)| kind == ENDED).map(|(_, n)| n).sum();
+        let findings = group(findings, &plan.upgrade_reads);
+        let met = plan.met.lock().expect("no panic while comparing").clone();
+        Self { plan, findings, met, tried, ended, interface, skipped, tries }
     }
 
     /// Too little worked to say anything: nothing could be read, and no call
     /// was accepted by both versions after the upgrade.
     fn inconclusive(&self) -> bool {
         self.findings.is_empty()
-            && self.met.is_empty()
             && (if self.plan.changes.is_empty() { self.plan.reads.is_empty() } else { self.tried.values().all(|t| t.after == 0) })
     }
 
@@ -165,8 +161,7 @@ impl Report {
     /// upgrade, and all of them.
     fn compared(&self) -> (usize, usize) {
         let calls = self.tried.values().filter(|t| t.after > 0).count();
-        let started = self.plan.start.first.as_ref().map_or("__constructor", |c| &c.function);
-        let all = self.plan.old.functions.iter().filter(|f| f.name != started && f.name != "__constructor");
+        let all = self.plan.old.functions.iter().filter(|f| f.name != "__constructor");
         (calls + self.reads().len(), all.count())
     }
 
@@ -183,14 +178,6 @@ impl Report {
         let mut names: Vec<_> = self.plan.reads.iter().map(|r| r.function.as_str()).collect();
         names.dedup();
         names
-    }
-
-    fn start(&self) -> String {
-        match (&self.plan.start.first, &self.plan.start.constructor[..]) {
-            (Some(first), _) => first.text.clone(),
-            (None, []) => "no arguments".into(),
-            (None, args) => crate::upgrade::call("constructor", args.to_vec(), &self.plan.names).text,
-        }
     }
 
     /// Functions whose average cost moved by 10% or more.
@@ -320,13 +307,22 @@ impl Report {
             let met = if self.met.contains(s) { "seen" } else { "not seen this time" };
             format!("{s}  ({met})")
         };
-        add("Expected differences", self.expected.iter().map(expected).collect());
+        add("Expected differences", self.plan.expected.iter().map(expected).collect());
         add("Interface", self.interface.clone());
         let mut tried = vec![format!(
             "{} random histories of {} calls from seed {}, in {:.1} s",
-            self.histories, self.length, self.seed, self.time.as_secs_f64()
+            self.tries.histories,
+            self.tries.length,
+            self.tries.seed,
+            self.tries.time.as_secs_f64()
         )];
-        tried.push(format!("started with {}", self.start()));
+        for i in 0..self.plan.starts.len() {
+            let or = if i == 0 { "started with" } else { "or with" };
+            tried.push(format!("{or} {}", self.plan.start_text(i)));
+        }
+        if self.plan.starts.len() > 1 {
+            tried.push("these values are made up; if they make no sense, choose your own with --init".into());
+        }
         tried.extend(self.plan.after.iter().map(|c| format!("called after the upgrade: {}", c.text)));
         let rows = self.tried.iter().filter(|(_, t)| t.accepted > 0);
         tried.extend(rows.map(|(name, t)| format!("{name}: accepted {} of {} times", t.accepted, t.calls)));
@@ -342,8 +338,15 @@ impl Report {
             missing.push(format!("never accepted by both after the upgrade: {}", list(self.never_after())));
         }
         missing.extend(self.skipped.clone());
-        if !self.plan.lost_reads.is_empty() {
-            let names: Vec<_> = self.plan.lost_reads.iter().map(String::as_str).collect();
+        missing.extend(self.plan.unsupported.iter().map(|(name, why)| format!("{name}: {why}")));
+        if self.ended > 0 {
+            missing.push(format!(
+                "what comes after a known difference, in {} of {} histories",
+                self.ended, self.tries.histories
+            ));
+        }
+        if !self.plan.upgrade_reads.is_empty() {
+            let names: Vec<_> = self.plan.upgrade_reads.iter().map(String::as_str).collect();
             missing.push(format!("not read again after it differed at the upgrade: {}", list(names)));
         }
         add("Not compared", missing);
@@ -431,6 +434,13 @@ fn interface(old: &Contract, new: &Contract) -> Vec<String> {
                 out.push(format!("changed  {}\n        to {}", f.signature(), n.signature()))
             }
             _ => {}
+        }
+    }
+    // Values are compared while running. This is for whoever reads the types.
+    for (name, t) in &old.types {
+        let list = |t| members(t).iter().map(|(n, t)| format!("{n}: {t}")).collect::<Vec<_>>().join(", ");
+        if let Some(n) = new.types.get(name).filter(|n| members(n) != members(t)) {
+            out.push(format!("type     {name} {{{}}}\n        to {name} {{{}}}", list(t), list(n)));
         }
     }
     let added = new.functions.iter().filter(|f| old.function(&f.name).is_none());

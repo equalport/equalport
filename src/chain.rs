@@ -1,16 +1,26 @@
 //! A Stellar network in memory. Contracts run as the WebAssembly that would be
 //! deployed, on the same host code as the real network.
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
 use soroban_sdk::{
-    testutils::{Address as _, EnvTestConfig, Events as _, Ledger as _},
+    testutils::{Address as _, AuthorizedInvocation, EnvTestConfig, Events as _, Ledger as _},
     xdr::{ContractEventBody, ScError, ScErrorCode, ScErrorType, ScVal},
     Address, Env, Error, Symbol, TryFromVal, Val, Vec,
 };
 
 /// Ledgers close about every five seconds.
-const LEDGER_SECONDS: u64 = 5;
+pub const LEDGER_SECONDS: u64 = 5;
+pub const FIRST_LEDGER: u32 = 1_000;
+
+/// What one transaction may use on the main network is 400 million instructions.
+/// The memory limit is wider than there, because only runaway loops matter here.
+const INSTRUCTIONS: u64 = 400_000_000;
+const MEMORY: u64 = 400_000_000;
+const TOO_MUCH: &str = "more work than the network allows";
 
 pub struct Chain {
+    start: u64,
     pub env: Env,
     pub accounts: std::vec::Vec<Address>,
 }
@@ -18,8 +28,8 @@ pub struct Chain {
 pub struct Receipt {
     pub value: ScVal,
     pub events: std::vec::Vec<Event>,
-    /// Everyone who had to sign, in order.
-    pub signers: std::vec::Vec<Address>,
+    /// Everyone who had to sign, and for what.
+    pub signers: std::vec::Vec<(Address, AuthorizedInvocation)>,
 }
 
 pub struct Event {
@@ -40,36 +50,47 @@ impl Chain {
         let env = Env::new_with_config(EnvTestConfig { capture_snapshot_at_drop: false });
         env.mock_all_auths_allowing_non_root_auth();
         env.cost_estimate().budget().reset_unlimited();
+        env.cost_estimate().disable_resource_limits();
         // Set by hand, because the defaults differ between SDK versions. The
         // lifetimes are those of the main network, read on 2026-12-22 with
         // `stellar network settings`.
         env.ledger().set_timestamp(time);
-        env.ledger().set_sequence_number(1_000);
+        env.ledger().set_sequence_number(FIRST_LEDGER);
         env.ledger().set_min_temp_entry_ttl(17_280);
         env.ledger().set_min_persistent_entry_ttl(2_073_600);
         env.ledger().set_max_entry_ttl(3_110_400);
         let accounts = (0..accounts).map(|_| Address::generate(&env)).collect();
-        Self { env, accounts }
+        Self { start: time, env, accounts }
     }
 
     /// Moves time on, together with the number of ledgers that would close.
     pub fn advance(&self, seconds: u64) {
         let ledger = self.env.ledger();
-        ledger.set_timestamp(ledger.timestamp() + seconds);
-        let ledgers = u32::try_from(seconds / LEDGER_SECONDS).expect("a shorter time");
-        ledger.set_sequence_number(ledger.sequence() + ledgers);
+        let time = ledger.timestamp() + seconds;
+        ledger.set_timestamp(time);
+        ledger.set_sequence_number(FIRST_LEDGER + ((time - self.start) / LEDGER_SECONDS) as u32);
+    }
+
+    /// Moves time on so far that the next call comes at this time.
+    pub fn wait_until(&self, time: u64) {
+        let now = self.env.ledger().timestamp() + LEDGER_SECONDS;
+        self.advance(time.saturating_sub(now));
     }
 
     pub fn call(&self, contract: &Address, function: &str, args: Vec<Val>) -> Result<Receipt, Failure> {
+        self.env.cost_estimate().budget().reset_limits(INSTRUCTIONS, MEMORY);
+        let result = catch_unwind(AssertUnwindSafe(|| self.invoke(contract, function, args)));
+        // The SDK itself panics when the limit is reached in one of its own steps.
+        let result = result.unwrap_or_else(|_| Err(Failure::Host(TOO_MUCH.into())));
         self.env.cost_estimate().budget().reset_unlimited();
-        let value = self.invoke(contract, function, args)?;
+        let value = result?;
         let events = self.env.events().all().filter_by_contract(contract);
         let events = events.events().iter().map(|e| {
             let ContractEventBody::V0(body) = &e.body;
             Event { topics: body.topics.to_vec(), data: body.data.clone() }
         });
         let events = events.collect();
-        let signers = self.env.auths().into_iter().map(|(who, _)| who).collect();
+        let signers = self.env.auths().into_iter().collect();
         let value = ScVal::try_from_val(&self.env, &value).expect("readable value");
         Ok(Receipt { value, events, signers })
     }
@@ -94,6 +115,7 @@ impl Chain {
             }
         });
         match error {
+            Some(ScError::Budget(_)) => TOO_MUCH.into(),
             Some(ScError::Auth(_)) => "a missing signature".into(),
             Some(ScError::WasmVm(ScErrorCode::InvalidAction)) => "a crash".into(),
             Some(ScError::Storage(ScErrorCode::MissingValue)) => "a missing stored value".into(),

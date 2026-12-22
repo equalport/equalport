@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
-use soroban_sdk::xdr::{Limited, Limits, ReadXdr, ScSpecEntry, ScSpecTypeDef as Type};
+use soroban_sdk::xdr::{Limited, Limits, ReadXdr, ScSpecEntry, ScSpecTypeDef as Type, ScSpecUdtUnionCaseV0 as Case};
 
 pub struct Contract {
     pub label: String,
@@ -46,7 +46,7 @@ impl Contract {
             types: BTreeMap::new(),
             errors: BTreeMap::new(),
         };
-        let mut input = Limited::new(spec.as_slice(), Limits::none());
+        let mut input = Limited::new(spec.as_slice(), Limits { depth: 200, len: 16 << 20 });
         for entry in ScSpecEntry::read_xdr_iter(&mut input) {
             let entry = entry.map_err(|e| format!("{label}: the interface can not be read: {e}"))?;
             let name = match &entry {
@@ -72,13 +72,33 @@ impl Contract {
                 ScSpecEntry::UdtStructV0(t) => t.name.to_utf8_string_lossy(),
                 ScSpecEntry::UdtUnionV0(t) => t.name.to_utf8_string_lossy(),
                 ScSpecEntry::UdtEnumV0(t) => t.name.to_utf8_string_lossy(),
-                _ => continue,
+                // An event can have the name of a type. The prefix keeps them apart.
+                ScSpecEntry::EventV0(t) => format!("event_{}", t.name.to_utf8_string_lossy()),
             };
             contract.types.insert(name, entry);
         }
+        contract.check_names()?;
         contract.functions.sort_by(|a, b| a.name.cmp(&b.name));
         contract.wasm = wasm;
         Ok(contract)
+    }
+
+    /// The names end up on a screen and in pull requests, and a hostile file can
+    /// put anything there.
+    fn check_names(&self) -> Result<(), String> {
+        let mut names: Vec<String> = self.errors.values().flatten().chain(self.types.keys()).cloned().collect();
+        for f in &self.functions {
+            names.push(f.name.clone());
+            names.extend(f.inputs.iter().map(|i| i.0.clone()));
+        }
+        for t in self.types.values() {
+            names.extend(members(t).into_iter().map(|m| m.0));
+        }
+        let plain = |n: &&String| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        match names.iter().find(|n| !plain(n)) {
+            Some(bad) => Err(format!("{}: {bad:?} is not a name a contract can have", self.label)),
+            None => Ok(()),
+        }
     }
 
     pub fn function(&self, name: &str) -> Option<&Function> {
@@ -95,8 +115,36 @@ impl Contract {
         let number = reason.strip_prefix("error #").and_then(|n| n.parse().ok());
         match number.and_then(|n: u32| self.errors.get(&n)) {
             Some(names) => format!("{reason} ({})", names.join(" or ")),
+            None if number.is_some() => format!("{reason} (not from this contract, so from one it calls)"),
             None => reason.into(),
         }
+    }
+}
+
+/// The fields or cases of a type of the contract, with what they hold.
+pub fn members(t: &ScSpecEntry) -> Vec<(String, String)> {
+    let types = |t: &[Type]| t.iter().map(type_name).collect::<Vec<_>>().join(", ");
+    match t {
+        ScSpecEntry::UdtStructV0(s) => {
+            s.fields.iter().map(|f| (f.name.to_utf8_string_lossy(), type_name(&f.type_))).collect()
+        }
+        ScSpecEntry::UdtUnionV0(u) => {
+            let case = |c: &Case| match c {
+                Case::VoidV0(c) => (c.name.to_utf8_string_lossy(), String::new()),
+                Case::TupleV0(c) => (c.name.to_utf8_string_lossy(), types(&c.type_)),
+            };
+            u.cases.iter().map(case).collect()
+        }
+        ScSpecEntry::UdtEnumV0(e) => {
+            e.cases.iter().map(|c| (c.name.to_utf8_string_lossy(), c.value.to_string())).collect()
+        }
+        ScSpecEntry::UdtErrorEnumV0(e) => {
+            e.cases.iter().map(|c| (c.name.to_utf8_string_lossy(), c.value.to_string())).collect()
+        }
+        ScSpecEntry::EventV0(e) => {
+            e.params.iter().map(|p| (p.name.to_utf8_string_lossy(), type_name(&p.type_))).collect()
+        }
+        _ => vec![],
     }
 }
 

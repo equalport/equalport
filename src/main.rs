@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use contract::Contract;
 use engine::survey;
-use report::{Finding, Report};
+use report::{Finding, Report, Tries};
 use upgrade::{trace, Compare, Plan};
 
 const HELP: &str = "\
@@ -86,7 +86,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             v.parse().map_err(|_| format!("{arg} needs a number, not {v:?}"))
         };
         match arg.as_str() {
-            "--init" => o.init = serde_json::from_str(&value?).map_err(|e| format!("--init: {e}"))?,
+            "--init" => o.init = serde_json::from_str(&value?).map_err(|e| format!("--init is not JSON: {e}"))?,
             "--after" => o.after.push(value?),
             "--expect" => o.expect = Some(value?),
             "--histories" => o.histories = number(value)?.max(1),
@@ -98,6 +98,9 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             _ => return Err(format!("unknown option {arg}. Try equalport --help")),
         }
     }
+    if o.length > 1_000 || o.seed.checked_add(o.histories).is_none() {
+        return Err("--length goes up to 1000, and --seed has to leave room for --histories".into());
+    }
     Ok(o)
 }
 
@@ -107,17 +110,20 @@ fn load(from: &str, network: &str) -> Result<Vec<u8>, String> {
     if !is_address {
         return std::fs::read(from).map_err(|e| format!("{from}: {e}"));
     }
-    let to = std::env::temp_dir().join(format!("equalport-{}-{from}.wasm", std::process::id()));
+    // Making the directory fails when somebody else already put one there.
+    let directory = std::env::temp_dir().join(format!("equalport-{}", std::process::id()));
+    std::fs::create_dir(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
+    let to = directory.join("old.wasm");
     let fetched = std::process::Command::new("stellar")
         .args(["contract", "fetch", "--id", from, "--network", network, "--out-file"])
         .arg(&to)
-        .output()
-        .map_err(|e| format!("fetching {from} needs the `stellar` command: {e}"))?;
-    if !fetched.status.success() {
-        return Err(format!("{from}: {}", String::from_utf8_lossy(&fetched.stderr).trim()));
-    }
-    let wasm = std::fs::read(&to).map_err(|e| e.to_string());
-    let _ = std::fs::remove_file(&to);
+        .output();
+    let wasm = match fetched {
+        Err(e) => Err(format!("fetching {from} needs the `stellar` command: {e}")),
+        Ok(f) if !f.status.success() => Err(format!("{from}: {}", String::from_utf8_lossy(&f.stderr).trim())),
+        Ok(_) => std::fs::read(&to).map_err(|e| e.to_string()),
+    };
+    let _ = std::fs::remove_dir_all(&directory);
     wasm
 }
 
@@ -127,57 +133,48 @@ fn upgrade_reads(signature: &str) -> Vec<String> {
     reads.split(", ").filter(|r| !r.is_empty()).map(String::from).collect()
 }
 
+/// A title as the report prints it: `2) burn: old ok, new error #4  (seed 7)`.
+fn expected_line(line: &str) -> Option<String> {
+    let line = line.split(" # ").next().unwrap_or(line);
+    let line = line.split("  (").next().unwrap_or(line).trim();
+    let line = line.trim_start_matches("- ").trim_start_matches("also: ");
+    let number = line.split_once(") ").filter(|(n, _)| n.parse::<u32>().is_ok());
+    let line = number.map_or(line, |(_, rest)| rest);
+    (!line.is_empty() && !line.starts_with('#')).then(|| line.to_string())
+}
+
 fn compare(o: &Options, old: Contract, new: Contract) -> Result<Report, String> {
     let expected: BTreeSet<String> = match &o.expect {
         None => BTreeSet::new(),
         Some(path) => {
             let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-            let line = |l: &str| l.split(" # ").next().unwrap_or(l).trim().to_string();
-            text.lines().map(line).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
+            text.lines().filter_map(expected_line).collect()
         }
     };
-    let mut plan = Plan::new(old, new, &o.init, &o.after, expected.clone())?;
+    let mut plan = Plan::new(old, new, &o.init, &o.after, expected)?;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let started = Instant::now();
-    // Reads that were expected to change are looked at once, and then left out.
-    let meant: BTreeSet<String> = expected.iter().flat_map(|e| upgrade_reads(e)).collect();
-    if !meant.is_empty() {
-        let shared = Arc::new(plan);
-        let changed: BTreeSet<_> =
-            (0..20).flat_map(|i| shared.changed_reads(o.seed + i, o.length)).collect();
-        plan = Arc::into_inner(shared).expect("all copies are gone");
-        let met = |e: &&String| upgrade_reads(e).iter().any(|r| changed.contains(r));
-        plan.met.get_mut().expect("nobody else").extend(expected.iter().filter(met).cloned());
-        plan.lost_reads = meant;
-    }
     let mut findings: Vec<Finding> = vec![];
-    let (plan, coverage) = loop {
-        let seeds = o.seed..o.seed + o.histories;
+    let coverage = loop {
         let shared = Arc::new(plan);
+        let seeds = o.seed..o.seed + o.histories;
         let (coverage, found) = survey(&Compare(shared.clone()), seeds, o.length, threads);
+        for m in &found {
+            let (steps, reads) = trace(&shared, &m.ops);
+            findings.push(Finding { what: m.signature.clone(), seed: m.seed, steps, reads });
+        }
         plan = Arc::into_inner(shared).expect("all copies are gone");
         if found.is_empty() {
-            break (plan, coverage);
+            break coverage;
         }
         // One difference can hide the next, so look again behind the ones found.
-        let before = plan.lost_reads.clone();
-        for m in &found {
-            plan.lost_reads.extend(upgrade_reads(&m.signature));
-            plan.seen.insert(m.signature.clone());
-        }
-        // The examples show what was new in this round.
-        let after = std::mem::replace(&mut plan.lost_reads, before);
-        let shared = Arc::new(plan);
         for m in found {
-            let (steps, reads) = trace(&shared, &m.ops);
-            findings.push(Finding { what: m.signature, seed: m.seed, steps, reads });
+            plan.upgrade_reads.extend(upgrade_reads(&m.signature));
+            plan.seen.insert(m.signature);
         }
-        plan = Arc::into_inner(shared).expect("all copies are gone");
-        plan.lost_reads = after;
     };
-    let met = plan.met.lock().expect("no panic while comparing").clone();
-    let met = met.intersection(&expected).cloned().collect();
-    Ok(Report::new(plan, coverage, findings, expected, met, o.histories, o.length, o.seed, started.elapsed()))
+    let tries = Tries { histories: o.histories, length: o.length, seed: o.seed, time: started.elapsed() };
+    Ok(Report::new(plan, coverage, findings, tries))
 }
 
 fn start() -> Result<ExitCode, String> {
