@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["vault_v1", "vault_v2", "vault_v2_fixed"]
+
+[workspace.dependencies]
+soroban-sdk = "=30.1.0"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+panic = "abort"
+codegen-units = 1
+lto = true

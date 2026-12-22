@@ -1,0 +1,31 @@
+[package]
+name = "equalport"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+description = "Shows what an upgrade changes in the behaviour of a Soroban smart contract"
+license = "Apache-2.0"
+keywords = ["soroban", "stellar", "upgrade", "testing", "smart-contracts"]
+categories = ["command-line-utilities", "development-tools::testing"]
+exclude = ["/tests", "/tools", "/.github", "/demo/*/", "/demo/Cargo.*"]
+publish = false
+
+[dependencies]
+hex = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+soroban-sdk = { version = "=30.1.0", features = ["testutils"] }
+
+[profile.release]
+debug = 0
+overflow-checks = true
+
+# soroban-env-host subtracts two TTLs without a check while it estimates rent
+# for tests (seen in 28.0.2, invocation_metering.rs). Only that estimate is
+# affected, and the comparison does not use it.
+[profile.release.package.soroban-env-host]
+overflow-checks = false
+
+# Contracts are built on their own.
+[workspace]
+exclude = ["demo", "tests/token"]

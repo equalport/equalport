@@ -1,0 +1,109 @@
+//! A Stellar network in memory. Contracts run as the WebAssembly that would be
+//! deployed, on the same host code as the real network.
+
+use soroban_sdk::{
+    testutils::{Address as _, EnvTestConfig, Events as _, Ledger as _},
+    xdr::{ContractEventBody, ScError, ScErrorCode, ScErrorType, ScVal},
+    Address, Env, Error, Symbol, TryFromVal, Val, Vec,
+};
+
+/// Ledgers close about every five seconds.
+const LEDGER_SECONDS: u64 = 5;
+
+pub struct Chain {
+    pub env: Env,
+    pub accounts: std::vec::Vec<Address>,
+}
+
+pub struct Receipt {
+    pub value: ScVal,
+    pub events: std::vec::Vec<Event>,
+    /// Everyone who had to sign, in order.
+    pub signers: std::vec::Vec<Address>,
+}
+
+pub struct Event {
+    pub topics: std::vec::Vec<ScVal>,
+    pub data: ScVal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// An error number of the contract itself.
+    Contract(u32),
+    /// Refused by the network: no signature, overflow, a trap, a limit.
+    Host(String),
+}
+
+impl Chain {
+    pub fn new(time: u64, accounts: usize) -> Self {
+        let env = Env::new_with_config(EnvTestConfig { capture_snapshot_at_drop: false });
+        env.mock_all_auths_allowing_non_root_auth();
+        env.cost_estimate().budget().reset_unlimited();
+        // Set by hand, because the defaults differ between SDK versions. The
+        // lifetimes are those of the main network, read on 2026-12-22 with
+        // `stellar network settings`.
+        env.ledger().set_timestamp(time);
+        env.ledger().set_sequence_number(1_000);
+        env.ledger().set_min_temp_entry_ttl(17_280);
+        env.ledger().set_min_persistent_entry_ttl(2_073_600);
+        env.ledger().set_max_entry_ttl(3_110_400);
+        let accounts = (0..accounts).map(|_| Address::generate(&env)).collect();
+        Self { env, accounts }
+    }
+
+    /// Moves time on, together with the number of ledgers that would close.
+    pub fn advance(&self, seconds: u64) {
+        let ledger = self.env.ledger();
+        ledger.set_timestamp(ledger.timestamp() + seconds);
+        let ledgers = u32::try_from(seconds / LEDGER_SECONDS).expect("a shorter time");
+        ledger.set_sequence_number(ledger.sequence() + ledgers);
+    }
+
+    pub fn call(&self, contract: &Address, function: &str, args: Vec<Val>) -> Result<Receipt, Failure> {
+        self.env.cost_estimate().budget().reset_unlimited();
+        let value = self.invoke(contract, function, args)?;
+        let events = self.env.events().all().filter_by_contract(contract);
+        let events = events.events().iter().map(|e| {
+            let ContractEventBody::V0(body) = &e.body;
+            Event { topics: body.topics.to_vec(), data: body.data.clone() }
+        });
+        let events = events.collect();
+        let signers = self.env.auths().into_iter().map(|(who, _)| who).collect();
+        let value = ScVal::try_from_val(&self.env, &value).expect("readable value");
+        Ok(Receipt { value, events, signers })
+    }
+
+    fn invoke(&self, contract: &Address, function: &str, args: Vec<Val>) -> Result<Val, Failure> {
+        let name = Symbol::new(&self.env, function);
+        match self.env.try_invoke_contract::<Val, Error>(contract, &name, args) {
+            Ok(value) => Ok(value.expect("Val converts to Val")),
+            Err(Ok(e)) if e.is_type(ScErrorType::Contract) => Err(Failure::Contract(e.get_code())),
+            Err(_) => Err(Failure::Host(self.reason())),
+        }
+    }
+
+    /// The caller only learns that a call failed. Why is in the diagnostics.
+    fn reason(&self) -> String {
+        let events = self.env.host().get_diagnostic_events().expect("diagnostics").0;
+        let error = events.iter().find_map(|e| {
+            let ContractEventBody::V0(body) = &e.event.body;
+            match &body.topics[..] {
+                [ScVal::Symbol(name), ScVal::Error(error), ..] if name.0.as_slice() == b"error" => Some(error),
+                _ => None,
+            }
+        });
+        match error {
+            Some(ScError::Auth(_)) => "a missing signature".into(),
+            Some(ScError::WasmVm(ScErrorCode::InvalidAction)) => "a crash".into(),
+            Some(ScError::Storage(ScErrorCode::MissingValue)) => "a missing stored value".into(),
+            Some(error) => format!("{error:?}"),
+            None => "no reason given".into(),
+        }
+    }
+
+    pub fn balance(&self, token: &Address, of: &Address) -> i128 {
+        self.env.cost_estimate().budget().reset_unlimited();
+        soroban_sdk::token::TokenClient::new(&self.env, token).balance(of)
+    }
+}

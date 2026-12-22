@@ -1,0 +1,238 @@
+{
+ "contract": "token",
+ "wasm": "target/wasm32v1-none/release/example_token.wasm",
+ "compare": [
+  "../target/release/equalport",
+  "token/target/wasm32v1-none/release/example_token.wasm"
+ ],
+ "wasm_flag": [],
+ "mark": "1) ",
+ "mutants": [
+  [
+   "anyone can mint",
+   "src/lib.rs",
+   "if operator != Self::owner(e.clone()) {",
+   "if false {",
+   0
+  ],
+  [
+   "mint keeps total supply",
+   "src/lib.rs",
+   "        set_supply(&e, Self::total_supply(e.clone()) + value);\n",
+   "",
+   0
+  ],
+  [
+   "burn keeps total supply",
+   "src/lib.rs",
+   "        set_supply(&e, Self::total_supply(e.clone()) - value);\n",
+   "",
+   0
+  ],
+  [
+   "one unit too much can be spent",
+   "src/lib.rs",
+   "if balance < value {",
+   "if balance + 1 < value {",
+   0
+  ],
+  [
+   "balance check missing",
+   "src/lib.rs",
+   "if balance < value {",
+   "if false {",
+   0
+  ],
+  [
+   "allowance check missing",
+   "src/lib.rs",
+   "if allowance < value {",
+   "if false {",
+   0
+  ],
+  [
+   "allowance is not used up",
+   "src/lib.rs",
+   "        set_allowance(&e, &from, &spender, allowance - value);\n",
+   "",
+   0
+  ],
+  [
+   "transfer to oneself creates tokens",
+   "src/lib.rs",
+   "    spend_balance(e, &from, value);\n    set_balance(e, &to, Token::balance(e.clone(), to.clone()) + value);",
+   "    let before = Token::balance(e.clone(), to.clone());\n    spend_balance(e, &from, value);\n    set_balance(e, &to, before + value);",
+   0
+  ],
+  [
+   "missing signature on transfer_from",
+   "src/lib.rs",
+   "        spender.require_auth();\n",
+   "",
+   0
+  ],
+  [
+   "approval event missing",
+   "src/lib.rs",
+   "        Approval { owner, spender, value }.publish(&e);\n",
+   "",
+   0
+  ],
+  [
+   "supply moves to persistent storage",
+   "src/lib.rs",
+   "e.storage().instance().get(&Key::Supply)",
+   "e.storage().persistent().get(&Key::Supply)",
+   0
+  ],
+  [
+   "owner read from persistent storage",
+   "src/lib.rs",
+   "e.storage().instance().get(&Key::Owner).unwrap()",
+   "e.storage().persistent().get(&Key::Owner).unwrap()",
+   0
+  ],
+  [
+   "balances read from temporary storage",
+   "src/lib.rs",
+   "e.storage().persistent().get(&Key::Balance(account))",
+   "e.storage().temporary().get(&Key::Balance(account))",
+   0
+  ],
+  [
+   "allowance key turned around",
+   "src/lib.rs",
+   "get(&Key::Allowance(owner, spender))",
+   "get(&Key::Allowance(spender, owner))",
+   0
+  ],
+  [
+   "supply read as another type",
+   "src/lib.rs",
+   "e.storage().instance().get(&Key::Supply).unwrap_or(0)",
+   "e.storage().instance().get::<_, u128>(&Key::Supply).unwrap_or(0) as i128",
+   0
+  ],
+  [
+   "balance read as another type",
+   "src/lib.rs",
+   "e.storage().persistent().get(&Key::Balance(account)).unwrap_or(0)",
+   "e.storage().persistent().get::<_, (i128, u32)>(&Key::Balance(account)).map_or(0, |b| b.0)",
+   0
+  ],
+  [
+   "error numbers shift",
+   "src/lib.rs",
+   "    InsufficientBalance = 2,\n    InsufficientAllowance = 3,",
+   "    InsufficientAllowance = 2,\n    InsufficientBalance = 3,",
+   0
+  ],
+  [
+   "event loses its receiver",
+   "src/lib.rs",
+   "#[contractevent(data_format = \"single-value\")]\npub struct Transfer {\n    #[topic]\n    pub from: Option<Address>,\n    #[topic]\n    pub to",
+   "#[contractevent]\npub struct Transfer {\n    #[topic]\n    pub from: Option<Address>,\n    pub to",
+   0
+  ],
+  [
+   "approval event in another format",
+   "src/lib.rs",
+   "#[contractevent(data_format = \"single-value\")]\npub struct Approval",
+   "#[contractevent]\npub struct Approval",
+   0
+  ],
+  [
+   "new limit on large transfers",
+   "src/lib.rs",
+   "    spend_balance(e, &from, value);\n    set",
+   "    if value > 300_000_000 {\n        panic_with_error!(e, Error::InsufficientBalance);\n    }\n    spend_balance(e, &from, value);\n    set",
+   0
+  ],
+  [
+   "one unit of fee above 1000",
+   "src/lib.rs",
+   "    set_balance(e, &to, Token::balance(e.clone(), to.clone()) + value);\n    Transfer { from: Some(from), to: Some",
+   "    let fee = if value > 1000 { 1 } else { 0 };\n    set_balance(e, &to, Token::balance(e.clone(), to.clone()) + value - fee);\n    Transfer { from: Some(from), to: Some",
+   0
+  ],
+  [
+   "transfer to oneself refused",
+   "src/lib.rs",
+   "    spend_balance(e, &from, value);\n    set",
+   "    if from == to {\n        panic_with_error!(e, Error::NotOwner);\n    }\n    spend_balance(e, &from, value);\n    set",
+   0
+  ],
+  [
+   "zero amounts refused",
+   "src/lib.rs",
+   "    if value < 0 {",
+   "    if value <= 0 {",
+   0
+  ],
+  [
+   "missing signature on burn",
+   "src/lib.rs",
+   "    pub fn burn(e: Env, from: Address, value: i128) {\n        from.require_auth();",
+   "    pub fn burn(e: Env, from: Address, value: i128) {",
+   0
+  ],
+  [
+   "extra signature on mint",
+   "src/lib.rs",
+   "        operator.require_auth();\n",
+   "        operator.require_auth();\n        to.require_auth();\n",
+   0
+  ],
+  [
+   "transfers stop at a date",
+   "src/lib.rs",
+   "        from.require_auth();\n        check_amount(&e, value);\n        move_balance",
+   "        from.require_auth();\n        if e.ledger().timestamp() > 1_800_000_000 + 60 * 86_400 {\n            panic_with_error!(&e, Error::NotOwner);\n        }\n        check_amount(&e, value);\n        move_balance",
+   0
+  ],
+  [
+   "allowance written to temporary storage",
+   "src/lib.rs",
+   "    e.storage().persistent().set(&key, &value);\n    e.storage().persistent().extend_ttl(&key, 29 * DAY, 30 * DAY);\n}\n\nfn spend",
+   "    e.storage().temporary().set(&key, &value);\n}\n\nfn spend",
+   0
+  ],
+  [
+   "balances no longer kept alive",
+   "src/lib.rs",
+   "    e.storage().persistent().set(&key, &value);\n    e.storage().persistent().extend_ttl(&key, 29 * DAY, 30 * DAY);",
+   "    e.storage().persistent().set(&key, &value);",
+   0
+  ]
+ ],
+ "harmless": [
+  [
+   "storage keys in another order",
+   "src/lib.rs",
+   "    Owner,\n    Supply,\n    Balance(Address),",
+   "    Balance(Address),\n    Supply,\n    Owner,",
+   0
+  ],
+  [
+   "supply added the other way round",
+   "src/lib.rs",
+   "Self::total_supply(e.clone()) + value",
+   "value + Self::total_supply(e.clone())",
+   0
+  ],
+  [
+   "unused storage key added",
+   "src/lib.rs",
+   "    Supply,\n",
+   "    Supply,\n    Paused,\n",
+   0
+  ],
+  [
+   "new read function",
+   "src/lib.rs",
+   "    pub fn owner(e: Env)",
+   "    pub fn version(_e: Env) -> u32 {\n        2\n    }\n\n    pub fn owner(e: Env)",
+   0
+  ]
+ ]
+}
