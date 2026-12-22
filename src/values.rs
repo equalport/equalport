@@ -1,17 +1,18 @@
 //! Makes up arguments from the types in a contract's interface, and shows
 //! values as text.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use soroban_sdk::xdr::{
-    Duration, Int128Parts, Int256Parts, ScAddress, ScBytes, ScMap, ScMapEntry, ScSpecEntry, ScSpecTypeDef as Type,
+    Duration, Int128Parts, Int256Parts, ScAddress, ScBytes, ScError, ScMap, ScMapEntry, ScSpecEntry, ScSpecTypeDef as Type,
     ScSpecUdtUnionCaseV0 as Case, ScString, ScSymbol, ScVal, ScVec, TimePoint, UInt128Parts, UInt256Parts,
 };
 
+use crate::chain::{FIRST_LEDGER, LEDGER_SECONDS};
 use crate::rng::Rng;
 
 pub const START: u64 = 1_800_000_000;
-pub const FIRST_LEDGER: u32 = 1_000;
 
 /// Everything arguments are made of.
 pub struct Pool<'a> {
@@ -24,7 +25,11 @@ pub struct Pool<'a> {
     /// Two accounts that one history is mostly about. Otherwise an approval and
     /// a transfer that uses it seldom meet.
     pub favourites: Vec<ScAddress>,
+    /// How deep inside a type we are, because a type can contain itself.
+    pub depth: Cell<u32>,
 }
+
+const DEEP: u32 = 6;
 
 /// Whether an address with this name is probably a token contract.
 pub fn names_a_token(name: &str) -> bool {
@@ -32,6 +37,11 @@ pub fn names_a_token(name: &str) -> bool {
     let name = name.to_lowercase();
     WORDS.iter().any(|w| name.contains(w)) && !name.contains("owner")
 }
+
+/// Zero or one second would be over before the next call.
+const DURATIONS: [&str; 11] = [
+    "period", "duration", "interval", "lock", "delay", "window", "cooldown", "timeout", "term", "vesting", "cliff",
+];
 
 fn has(name: &str, words: &[&str]) -> bool {
     let name = name.to_lowercase();
@@ -48,13 +58,30 @@ impl Pool<'_> {
 
     /// An argument of type `t` for a parameter called `name`.
     pub fn any(&self, rng: &mut Rng, t: &Type, name: &str) -> Result<ScVal, String> {
+        let depth = self.depth.get();
+        if depth > 4 * DEEP {
+            return Err("a type that never ends can not be made up".into());
+        }
+        self.depth.set(depth + 1);
+        let made = self.inside(rng, t, name, depth > DEEP);
+        self.depth.set(depth);
+        made
+    }
+
+    fn inside(&self, rng: &mut Rng, t: &Type, name: &str, deep: bool) -> Result<ScVal, String> {
         Ok(match t {
+            Type::Option(_) if deep => ScVal::Void,
+            Type::Vec(_) if deep => list(vec![])?,
+            Type::Map(_) if deep => map(vec![])?,
+            Type::BytesN(b) if b.n > 65_536 => return Err("too many bytes".into()),
+            Type::Error => ScVal::Error(ScError::Contract(rng.below(4) as u32)),
             Type::Bool => ScVal::Bool(rng.chance(50)),
             Type::Void => ScVal::Void,
             Type::Val => ScVal::U32(rng.below(4) as u32),
             Type::U32 if has(name, &["ledger"]) => {
                 ScVal::U32(FIRST_LEDGER + rng.pick(&[0, 500, 100_000, 2_000_000]))
             }
+            Type::U32 if has(name, &DURATIONS) => ScVal::U32(rng.pick(&[12, 720, 17_280, 518_400])),
             Type::U32 if has(name, &["decimal"]) => ScVal::U32(7),
             Type::U32 => ScVal::U32(rng.below(6) as u32),
             Type::I32 => ScVal::I32(rng.below(6) as i32 - 1),
@@ -108,7 +135,7 @@ impl Pool<'_> {
                 }
                 map(fields.into_iter().map(|(n, v)| Ok((symbol(&n)?, v))).collect::<Result<_, String>>()?)
             }
-            Some(ScSpecEntry::UdtUnionV0(u)) => {
+            Some(ScSpecEntry::UdtUnionV0(u)) if !u.cases.is_empty() => {
                 let (case, types) = match &u.cases[rng.below(u.cases.len() as u64) as usize] {
                     Case::VoidV0(c) => (c.name.to_utf8_string_lossy(), vec![]),
                     Case::TupleV0(c) => (c.name.to_utf8_string_lossy(), c.type_.to_vec()),
@@ -119,8 +146,12 @@ impl Pool<'_> {
                 }
                 list(items)
             }
-            Some(ScSpecEntry::UdtEnumV0(e)) => {
+            Some(ScSpecEntry::UdtEnumV0(e)) if !e.cases.is_empty() => {
                 Ok(ScVal::U32(e.cases[rng.below(e.cases.len() as u64) as usize].value))
+            }
+            Some(ScSpecEntry::UdtErrorEnumV0(e)) if !e.cases.is_empty() => {
+                let code = e.cases[rng.below(e.cases.len() as u64) as usize].value;
+                Ok(ScVal::Error(ScError::Contract(code)))
             }
             _ => Err(format!("type {type_name} can not be made up")),
         }
@@ -139,7 +170,9 @@ impl Pool<'_> {
     }
 
     fn time_or_count(&self, rng: &mut Rng, name: &str) -> u64 {
-        if has(name, &["time", "deadline", "expir", "until", "start", "end", "maturity"]) {
+        if has(name, &DURATIONS) {
+            rng.pick(&[60, 3_600, 86_400, 2_592_000])
+        } else if has(name, &["time", "deadline", "expir", "until", "start", "end", "maturity"]) {
             START + rng.pick(&[0, 60, 86_400, 2_600_000])
         } else {
             rng.pick(&[0, 1, 2, 3, 10, 86_400])
@@ -153,7 +186,7 @@ impl Pool<'_> {
             return Ok(from.iter().cloned().map(ScVal::Address).collect());
         }
         if matches!(t, Type::U32) && !has(name, &["ledger"]) {
-            return Ok((0..4).map(ScVal::U32).collect());
+            return Ok((0..6).map(ScVal::U32).collect());
         }
         let mut out = vec![];
         for seed in 0..12 {
@@ -303,6 +336,42 @@ pub fn show(value: &ScVal, names: &Names) -> String {
             format!("{{{}}}", entries.iter().map(entry).collect::<Vec<_>>().join(", "))
         }
         other => format!("{other:?}"),
+    }
+}
+
+/// The type of a value, which clients also depend on. Without it an amount that
+/// turns from i128 into u128 looks the same.
+pub fn shape(value: &ScVal) -> String {
+    let all = |items: &[ScVal]| {
+        let mut shapes: Vec<_> = items.iter().map(shape).collect();
+        shapes.dedup();
+        shapes.join(", ")
+    };
+    match value {
+        ScVal::Vec(Some(items)) => format!("[{}]", all(items)),
+        ScVal::Map(Some(entries)) => {
+            let entry = |e: &ScMapEntry| match &e.key {
+                ScVal::Symbol(s) => format!("{}: {}", s.to_utf8_string_lossy(), shape(&e.val)),
+                key => format!("{}: {}", shape(key), shape(&e.val)),
+            };
+            let mut entries: Vec<_> = entries.iter().map(entry).collect();
+            entries.dedup();
+            format!("{{{}}}", entries.join(", "))
+        }
+        other => other.name().to_lowercase(),
+    }
+}
+
+/// Every number inside `value` that can be a time or a length of time.
+pub fn times(value: &ScVal, out: &mut Vec<u64>) {
+    match value {
+        ScVal::U64(n) | ScVal::Timepoint(TimePoint(n)) | ScVal::Duration(Duration(n)) => out.push(*n),
+        // A ledger number, or a number of ledgers.
+        ScVal::U32(n) if *n > FIRST_LEDGER => out.push(START + LEDGER_SECONDS * (*n - FIRST_LEDGER) as u64),
+        ScVal::U32(n) if *n >= 12 => out.push(LEDGER_SECONDS * *n as u64),
+        ScVal::Vec(Some(items)) => items.iter().for_each(|i| times(i, out)),
+        ScVal::Map(Some(entries)) => entries.iter().for_each(|e| times(&e.val, out)),
+        _ => {}
     }
 }
 

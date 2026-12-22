@@ -43,12 +43,27 @@ pub trait Spec: Sync {
     fn kind<'a>(&self, op: &'a Self::Op) -> &'a str;
 
     /// What differs between two accepted operations.
-    fn accepted_difference(&self, old: &[String], new: &[String]) -> &'static str;
+    fn accepted_difference(&self, old: &[String], new: &[String]) -> String;
 
-    /// Whether this difference has been reported before, or was expected. When
-    /// the two states can no longer be compared, the history ends there.
-    fn known(&self, signature: &str) -> bool;
+    fn news(&self, signature: &str) -> News;
+
+    /// Stands in for an operation that only matters because it takes time.
+    fn idle(&self) -> Self::Op;
 }
+
+/// Whether a difference was seen before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum News {
+    New,
+    /// Reported already. What follows from it is no news, so the history ends.
+    Reported,
+    /// Meant, or changed by the upgrade itself. The history goes on without the
+    /// values that differ.
+    Expected,
+}
+
+/// Counts histories that ended at a known difference, in [`Coverage`].
+pub const ENDED: &str = "(ended)";
 
 /// How often each kind of operation ended in each outcome on the old side.
 pub type Coverage = BTreeMap<(String, String), u64>;
@@ -65,6 +80,7 @@ pub struct Mismatch<Op> {
 /// that is not known.
 fn compare<S: Spec>(spec: &S, ops: &[S::Op], coverage: &mut Coverage) -> Option<(usize, String)> {
     let (mut old, mut new) = (spec.side(false), spec.side(true));
+    let mut ignored: Vec<String> = vec![];
     for (i, op) in ops.iter().enumerate() {
         let kind = spec.kind(op);
         let (a, b) = (old.apply(op), new.apply(op));
@@ -76,19 +92,30 @@ fn compare<S: Spec>(spec: &S, ops: &[S::Op], coverage: &mut Coverage) -> Option<
                 }
                 _ => format!("{kind}: old {}, new {}", a.label(), b.label()),
             };
-            if !spec.known(&signature) {
-                return Some((i, signature));
-            }
-            if a.is_ok() != b.is_ok() {
-                return None;
+            match spec.news(&signature) {
+                News::New => return Some((i, signature)),
+                // Only one side did it, so from here they differ anyway.
+                _ if a.is_ok() != b.is_ok() => return ended(coverage, signature),
+                News::Reported => return ended(coverage, signature),
+                News::Expected => {}
             }
         }
-        let changed = changed(&old.state(), &new.state());
+        let mut changed = changed(&old.state(), &new.state());
+        changed.retain(|name| !ignored.contains(name));
         if !changed.is_empty() {
             let signature = format!("{kind}: different {}", changed.join(", "));
-            return (!spec.known(&signature)).then_some((i, signature));
+            match spec.news(&signature) {
+                News::New => return Some((i, signature)),
+                News::Reported => return ended(coverage, signature),
+                News::Expected => ignored.extend(changed),
+            }
         }
     }
+    None
+}
+
+fn ended(coverage: &mut Coverage, signature: String) -> Option<(usize, String)> {
+    *coverage.entry((ENDED.into(), signature)).or_default() += 1;
     None
 }
 
@@ -152,7 +179,7 @@ pub fn survey<S: Spec>(
 }
 
 /// Removes ever smaller chunks for as long as the history keeps failing in the
-/// same way.
+/// same way. What can not go because it takes time becomes a wait.
 fn shrink<S: Spec>(spec: &S, m: &mut Mismatch<S::Op>) {
     let fails = |ops: &[S::Op]| {
         compare(spec, ops, &mut Coverage::new()).is_some_and(|(_, signature)| signature == m.signature)
@@ -175,6 +202,12 @@ fn shrink<S: Spec>(spec: &S, m: &mut Mismatch<S::Op>) {
             chunk = chunk.div_ceil(2);
         } else if !removed {
             break;
+        }
+    }
+    for i in 0..ops.len() {
+        let op = std::mem::replace(&mut ops[i], spec.idle());
+        if !fails(&ops) {
+            ops[i] = op;
         }
     }
     m.ops = ops;
@@ -216,11 +249,14 @@ mod tests {
         fn kind<'a>(&self, _: &'a u64) -> &'a str {
             "add"
         }
-        fn accepted_difference(&self, _: &[String], _: &[String]) -> &'static str {
-            "events"
+        fn accepted_difference(&self, _: &[String], _: &[String]) -> String {
+            "events".into()
         }
-        fn known(&self, signature: &str) -> bool {
-            signature == self.known
+        fn news(&self, signature: &str) -> News {
+            if signature == self.known { News::Reported } else { News::New }
+        }
+        fn idle(&self) -> u64 {
+            0
         }
     }
 

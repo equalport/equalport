@@ -6,7 +6,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 
 use soroban_sdk::{
-    testutils::storage::{Instance as _, Persistent as _},
+    testutils::{
+        storage::{Instance as _, Persistent as _},
+        AuthorizedFunction, AuthorizedInvocation,
+    },
     token::StellarAssetClient,
     xdr::{ScAddress, ScVal},
     Address, ContractExecutable, TryFromVal, TryIntoVal, Val, Vec as HostVec,
@@ -14,17 +17,20 @@ use soroban_sdk::{
 
 use crate::chain::{Chain, Failure, Receipt};
 use crate::contract::{Contract, Function};
-use crate::engine::{function_of, Outcome, Side, Spec, State};
+use crate::engine::{function_of, News, Outcome, Side, Spec, State};
 use crate::rng::Rng;
-use crate::values::{names_a_token, show, symbols, Names, Pool, START};
+use crate::values::{names_a_token, shape, show, symbols, times, Names, Pool, START};
 
 pub const PEOPLE: [&str; 4] = ["alice", "bob", "carol", "dave"];
 const TOKENS: [&str; 2] = ["token_a", "token_b"];
 const DAY: u64 = 86_400;
 /// Reads with more combinations than this are only sampled.
 const READS_PER_FUNCTION: usize = 16;
-/// Accepted starts to choose from.
+/// Accepted starts to choose from, and how many of them are used.
 const STARTS: usize = 12;
+const STARTS_USED: usize = 3;
+/// Reads after every step, for all functions together.
+const READS: usize = 400;
 
 /// Functions that replace the code. Random arguments make no sense for them.
 pub fn replaces_code(f: &Function) -> bool {
@@ -33,8 +39,13 @@ pub fn replaces_code(f: &Function) -> bool {
 
 #[derive(Clone)]
 pub enum Op {
+    /// Starts over with other arguments, by their place in the plan. Only at the
+    /// beginning of a history.
+    Start(usize, String),
     Call(Call),
     Wait(u64),
+    /// Waits until the next call comes at this time.
+    Until(u64),
     Upgrade,
 }
 
@@ -49,7 +60,10 @@ impl std::fmt::Debug for Op {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             Self::Call(call) => write!(f, "{}", call.text),
-            Self::Wait(seconds) => write!(f, "wait {} days", seconds / DAY),
+            Self::Start(_, text) => write!(f, "start with {text}"),
+            Self::Wait(seconds) if seconds % DAY == 0 => write!(f, "wait {} days", seconds / DAY),
+            Self::Wait(seconds) => write!(f, "wait {seconds} seconds"),
+            Self::Until(time) => write!(f, "wait until time {time}"),
             Self::Upgrade => write!(f, "UPGRADE"),
         }
     }
@@ -66,21 +80,25 @@ pub struct Plan {
     pub old: Contract,
     pub new: Contract,
     pub names: Names,
-    pub start: Start,
+    /// Ways to start, the liveliest first.
+    pub starts: Vec<Start>,
     pub with_tokens: bool,
     /// Calls to make right after the upgrade, such as a migration.
     pub after: Vec<Call>,
     /// Functions that change something, and all functions to try.
     pub changes: Vec<Function>,
+    /// Functions whose arguments can not be made up, and why.
+    pub unsupported: Vec<(String, String)>,
     pub reads: Vec<Call>,
     pub symbols: Vec<String>,
-    /// Differences that are already reported or were expected.
-    pub seen: BTreeSet<String>,
-    /// Which of those really happened.
+    /// Differences that the user meant, and which of those really happened.
+    pub expected: BTreeSet<String>,
     pub met: Mutex<BTreeSet<String>>,
-    /// Reads that went wrong at the upgrade itself; every later step would show
-    /// them again.
-    pub lost_reads: BTreeSet<String>,
+    /// Differences that are already reported.
+    pub seen: BTreeSet<String>,
+    /// Reads that the upgrade itself changed; every later step would show them
+    /// again.
+    pub upgrade_reads: BTreeSet<String>,
     /// Processor instructions per function: calls, and the sum for each side.
     pub cost: Mutex<[BTreeMap<String, (u64, i64)>; 2]>,
 }
@@ -121,6 +139,14 @@ impl World {
 
     fn call(&self, call: &Call) -> Result<Receipt, Failure> {
         self.chain.call(&self.id, &call.function, host_args(&self.chain, &call.args))
+    }
+
+    /// Whether this call, which was just accepted, writes. The network also
+    /// writes when it restores what was not used for months, so only a second
+    /// time counts.
+    fn writes(&self, call: &Call) -> bool {
+        let wrote = || self.chain.env.cost_estimate().resources().write_entries > 0;
+        wrote() && (self.call(call).is_err() || wrote())
     }
 
     fn names(&self) -> Names {
@@ -186,14 +212,18 @@ fn find_start(
     with_tokens: bool,
     given: &serde_json::Value,
     names: &Names,
-) -> Result<Start, String> {
+) -> Result<Vec<Start>, String> {
     let first = ["initialize", "init", "__init"];
     let constructor = old.function("__constructor");
     let Some(f) = constructor.or_else(|| first.iter().find_map(|n| old.function(n))) else {
-        return Ok(Start::default());
+        return match given.as_object() {
+            Some(o) if o.is_empty() => Ok(vec![Start::default()]),
+            _ => Err("--init: the old version has no constructor and no initialize function".into()),
+        };
     };
     let pool = pool(old, names, &[]);
-    for name in given.as_object().map(|o| o.keys()).into_iter().flatten() {
+    let object = given.as_object().ok_or("--init needs names and values, such as {\"admin\": \"alice\"}")?;
+    for name in object.keys() {
         if !f.inputs.iter().any(|i| i.0 == *name) {
             return Err(format!("--init: {} has no argument {name:?}", f.name));
         }
@@ -229,9 +259,9 @@ fn find_start(
             break;
         }
     }
-    let best = accepted.into_iter().rev().max_by_key(|(score, _)| *score);
-    if let Some((_, start)) = best {
-        return Ok(start);
+    if !accepted.is_empty() {
+        accepted.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        return Ok(accepted.into_iter().take(STARTS_USED).map(|(_, start)| start).collect());
     }
     Err(format!(
         "could not start the old version. Last try: {last}\n\
@@ -252,6 +282,7 @@ fn pool<'a>(contract: &'a Contract, names: &Names, symbols: &[String]) -> Pool<'
         contract: pick(&["this_contract"]).pop(),
         symbols: symbols.to_vec(),
         favourites: vec![],
+        depth: Default::default(),
     }
 }
 
@@ -293,17 +324,37 @@ impl Plan {
                 names.push((address(&token.address()), name.into()));
             }
         }
-        let start = find_start(&old, with_tokens, init, &names)?;
-        let world = World::new(&old, &start, with_tokens)?;
+        for contract in [&old, &new] {
+            let upload = || {
+                let wasm = soroban_sdk::Bytes::from_slice(&blank.env, &contract.wasm);
+                blank.env.deployer().upload_contract_wasm(wasm)
+            };
+            catch_unwind(AssertUnwindSafe(upload))
+                .map_err(|_| format!("{}: the network would refuse this file", contract.label))?;
+        }
+        let starts = find_start(&old, with_tokens, init, &names)?;
+        let world = World::new(&old, &starts[0], with_tokens)?;
         let names = world.names();
         let mut found = vec![];
         world.stored().iter().for_each(|v| symbols(v, &mut found));
         let after = after.iter().map(|a| parse_after(&new, &names, a)).collect::<Result<_, _>>()?;
 
         let mut plan = Self {
-            old, new, names, start, with_tokens, after,
-            changes: vec![], reads: vec![], symbols: found,
-            seen: expected, met: Mutex::default(), lost_reads: BTreeSet::new(), cost: Mutex::default(),
+            old,
+            new,
+            names,
+            starts,
+            with_tokens,
+            after,
+            changes: vec![],
+            unsupported: vec![],
+            reads: vec![],
+            symbols: found,
+            expected,
+            met: Mutex::default(),
+            seen: BTreeSet::new(),
+            upgrade_reads: BTreeSet::new(),
+            cost: Mutex::default(),
         };
         plan.sort_functions()?;
         Ok(plan)
@@ -311,10 +362,8 @@ impl Plan {
 
     /// Functions both versions have, with the same interface.
     fn shared(&self) -> Vec<Function> {
-        let start = self.start.first.as_ref().map(|c| c.function.as_str());
         let keep = |f: &&Function| {
             f.name != "__constructor"
-                && Some(f.name.as_str()) != start
                 && !replaces_code(f)
                 && self.new.function(&f.name).is_some_and(|n| n.same_interface(f))
         };
@@ -325,11 +374,20 @@ impl Plan {
     /// only reads when it worked, wrote nothing, reported nothing and nobody
     /// had to sign.
     fn sort_functions(&mut self) -> Result<(), String> {
-        let shared = self.shared();
+        let mut shared = self.shared();
         let pool = pool(&self.old, &self.names, &self.symbols);
+        let mut unsupported = vec![];
+        shared.retain(|f| {
+            let tries = (0..20).map(|seed| random_call(&pool, &mut Rng::new(seed), f, &self.names).map(|_| ()));
+            let samples = f.inputs.iter().map(|(name, t)| pool.samples(t, name).map(|_| ()));
+            let problem = tries.chain(samples).find_map(Result::err);
+            unsupported.extend(problem.iter().map(|why| (f.name.clone(), why.clone())));
+            problem.is_none()
+        });
         let (mut worked, mut changed) = (BTreeSet::new(), BTreeSet::new());
         for seed in 0..30 {
-            let world = World::new(&self.old, &self.start, self.with_tokens)?;
+            let start = &self.starts[seed as usize % self.starts.len()];
+            let world = World::new(&self.old, start, self.with_tokens)?;
             let mut rng = Rng::new(seed);
             for _ in 0..3 * shared.len().max(10) {
                 if shared.is_empty() {
@@ -337,37 +395,72 @@ impl Plan {
                 }
                 let f = &shared[rng.below(shared.len() as u64) as usize];
                 let call = random_call(&pool, &mut rng, f, &self.names)?;
-                world.chain.advance(5);
+                // Some functions only do something after a while.
+                world.chain.advance(if rng.chance(10) { rng.pick(&[1, 7, 30]) * DAY } else { 5 });
                 if let Ok(receipt) = world.call(&call) {
                     worked.insert(f.name.clone());
-                    let written = world.chain.env.cost_estimate().resources().write_entries;
-                    if written > 0 || !receipt.events.is_empty() || !receipt.signers.is_empty() {
+                    if world.writes(&call) || !receipt.events.is_empty() || !receipt.signers.is_empty() {
                         changed.insert(f.name.clone());
                     }
                 }
             }
         }
+        let reading = shared.iter().filter(|f| worked.contains(&f.name) && !changed.contains(&f.name)).count();
+        let per_function = (READS / reading.max(1)).clamp(1, READS_PER_FUNCTION);
         for f in shared {
             if !worked.contains(&f.name) || changed.contains(&f.name) {
                 self.changes.push(f);
                 continue;
             }
-            let mut rows: Vec<Vec<ScVal>> = vec![vec![]];
-            for (name, t) in &f.inputs {
-                let samples = pool.samples(t, name)?;
-                rows = rows
-                    .iter()
-                    .flat_map(|row| samples.iter().map(|s| [row.as_slice(), std::slice::from_ref(s)].concat()))
-                    .take(READS_PER_FUNCTION)
-                    .collect();
+            let samples: Vec<Vec<ScVal>> =
+                f.inputs.iter().map(|(name, t)| pool.samples(t, name)).collect::<Result<_, _>>()?;
+            // Different combinations, spread over all arguments.
+            let (mut rng, mut rows) = (Rng::new(0), vec![]);
+            let all = samples.iter().map(Vec::len).fold(1, usize::saturating_mul);
+            for i in 0..20 * per_function {
+                let row: Vec<ScVal> = match &samples[..] {
+                    [only] => vec![only[i % only.len()].clone()],
+                    _ => samples.iter().map(|s| s[rng.below(s.len() as u64) as usize].clone()).collect(),
+                };
+                if !rows.contains(&row) {
+                    rows.push(row);
+                }
+                if rows.len() == per_function.min(all) {
+                    break;
+                }
             }
             self.reads.extend(rows.into_iter().map(|args| call(&f.name, args, &self.names)));
         }
+        self.unsupported = unsupported;
         Ok(())
     }
 
+    /// Whether a difference was reported or meant.
+    fn news(&self, signature: &str) -> News {
+        let mut meant: Vec<&String> = self.expected.iter().filter(|e| *e == signature).collect();
+        let mut known = !meant.is_empty();
+        if let Some((kind, names)) = signature.split_once(": different ") {
+            // `upgrade: different cap, name` also covers a history where only the
+            // cap differs, and two lines can cover one difference together.
+            let covered = names.split(", ").map(|name| {
+                let covers = |e: &&String| {
+                    e.split_once(": different ").is_some_and(|(k, n)| k == kind && n.split(", ").any(|n| n == name))
+                };
+                let before = meant.len();
+                meant.extend(self.expected.iter().filter(covers));
+                meant.len() > before || (kind == "upgrade" && self.upgrade_reads.contains(name))
+            });
+            known |= covered.fold(true, |all, one| all & one);
+        }
+        if !known {
+            return if self.seen.contains(signature) { News::Reported } else { News::New };
+        }
+        self.met.lock().expect("no panic while comparing").extend(meant.into_iter().cloned());
+        News::Expected
+    }
+
     pub fn side(self: &Arc<Self>, new: bool) -> Running {
-        let world = World::new(&self.old, &self.start, self.with_tokens).expect("it started before");
+        let world = World::new(&self.old, &self.starts[0], self.with_tokens).expect("it started before");
         Running { plan: self.clone(), world, new, upgraded: false }
     }
 }
@@ -405,19 +498,58 @@ impl Running {
         Outcome::Ok(vec![])
     }
 
-    fn receipt(&self, receipt: &Receipt) -> Vec<String> {
+    /// Who signed, what came back, the types of that, and the events.
+    fn receipt(&self, receipt: &Receipt, call: &str) -> Vec<String> {
         let names = &self.plan.names;
-        let list = |v: &[ScVal]| v.iter().map(|v| show(v, names)).collect::<Vec<_>>().join(", ");
-        let signers: Vec<_> = receipt.signers.iter().map(|s| show(&ScVal::Address(address(s)), names)).collect();
+        let signed = |(who, what): &(Address, AuthorizedInvocation)| {
+            let (what, inner) = self.signed(what);
+            let who = show(&ScVal::Address(address(who)), names);
+            // Signing for the call itself goes without saying.
+            let what = if what == call { String::new() } else { format!(" for {what}") };
+            let inner: String = inner.iter().map(|i| format!(" and {i}")).collect();
+            format!("{who}{what}{inner}")
+        };
+        let mut signers: Vec<_> = receipt.signers.iter().map(signed).collect();
+        signers.sort();
+        let (mut types, mut events) = (vec![shape(&receipt.value)], vec![]);
+        for e in &receipt.events {
+            let list = |v: &[ScVal]| v.iter().map(|v| show(v, names)).collect::<Vec<_>>().join(", ");
+            let (name, topics) =
+                e.topics.split_first().map_or(("".into(), &[][..]), |(n, t)| (show(n, names), t));
+            events.push(format!("event {name}({}) {}", list(topics), show(&e.data, names)));
+            types.extend(topics.iter().chain([&e.data]).map(shape));
+        }
         let mut out = vec![
             format!("signed by {}", if signers.is_empty() { "nobody".into() } else { signers.join(", ") }),
             format!("returned {}", show(&receipt.value, names)),
+            format!("types {}", types.join(", ")),
         ];
-        for e in &receipt.events {
-            let (name, topics) = e.topics.split_first().map_or(("".into(), &[][..]), |(n, t)| (show(n, names), t));
-            out.push(format!("event {name}({}) {}", list(topics), show(&e.data, names)));
-        }
+        out.extend(events);
         out
+    }
+
+    /// A signed call as text, and the calls inside it.
+    fn signed(&self, what: &AuthorizedInvocation) -> (String, Vec<String>) {
+        let (env, names) = (&self.world.chain.env, &self.plan.names);
+        let text = match &what.function {
+            AuthorizedFunction::Contract((contract, function, args)) => {
+                let args: Vec<_> = args
+                    .iter()
+                    .map(|a| ScVal::try_from_val(env, &a).map_or("?".into(), |a| show(&a, names)))
+                    .collect();
+                let on = match *contract == self.world.id {
+                    true => String::new(),
+                    false => format!("{}.", show(&ScVal::Address(address(contract)), names)),
+                };
+                format!("{on}{}({})", show(&ScVal::from(function), names), args.join(", "))
+            }
+            other => format!("{other:?}"),
+        };
+        let inner = what.sub_invocations.iter().flat_map(|i| {
+            let (text, inner) = self.signed(i);
+            [text].into_iter().chain(inner)
+        });
+        (text, inner.collect())
     }
 }
 
@@ -425,8 +557,17 @@ impl Side<Op> for Running {
     fn apply(&mut self, op: &Op) -> Outcome {
         let call = match op {
             Op::Upgrade => return self.upgrade(),
+            Op::Start(i, _) => {
+                let plan = &self.plan;
+                self.world = World::new(&plan.old, &plan.starts[*i], plan.with_tokens).expect("it started before");
+                return Outcome::Ok(vec![]);
+            }
             Op::Wait(seconds) => {
                 self.world.chain.advance(*seconds);
+                return Outcome::Ok(vec![]);
+            }
+            Op::Until(time) => {
+                self.world.chain.wait_until(*time);
                 return Outcome::Ok(vec![]);
             }
             Op::Call(call) => call,
@@ -440,7 +581,7 @@ impl Side<Op> for Running {
                     let entry = cost[self.new as usize].entry(call.function.clone()).or_default();
                     *entry = (entry.0 + 1, entry.1 + spent);
                 }
-                Outcome::Ok(self.receipt(&receipt))
+                Outcome::Ok(self.receipt(&receipt, &call.text))
             }
             Err(e) => Outcome::Rejected(reason(&e)),
         }
@@ -454,11 +595,18 @@ impl Side<Op> for Running {
             return state;
         }
         for read in &self.plan.reads {
-            if self.plan.lost_reads.contains(&read.function) {
-                continue;
-            }
             let value = match self.world.call(read) {
-                Ok(receipt) => show(&receipt.value, &self.plan.names),
+                Ok(receipt) => {
+                    // A read that starts to ask for a signature, to report or
+                    // to write is not the same read any more.
+                    let mut parts = self.receipt(&receipt, &read.text);
+                    if self.world.writes(read) {
+                        parts.push("writes".into());
+                    }
+                    parts.remove(1);
+                    state.insert(format!("{} besides its value", read.text), parts.join("; "));
+                    show(&receipt.value, &self.plan.names)
+                }
                 Err(e) => format!("refused: {}", reason(&e)),
             };
             state.insert(read.text.clone(), value);
@@ -489,18 +637,47 @@ impl Spec for Compare {
         let plan = &self.0;
         let mut pool = pool(&plan.old, &plan.names, &plan.symbols);
         pool.choose_favourites(rng);
-        let at = length / 4 + rng.below((length / 2).max(1) as u64) as usize;
         let mut ops = vec![];
+        let start = if rng.chance(50) { 0 } else { rng.below(plan.starts.len() as u64) as usize };
+        if start > 0 {
+            ops.push(Op::Start(start, plan.start_text(start)));
+        }
+        // Mistakes hide at the very second something ends. So remember every time
+        // that was used, and every length of time counted from each call.
+        let (mut now, mut spans) = (START, vec![]);
+        let started = &plan.starts[start];
+        let args = started.constructor.iter().chain(started.first.iter().flat_map(|c| &c.args));
+        args.for_each(|a| times(a, &mut spans));
+        let mut moments: Vec<u64> = spans.iter().copied().filter(|t| *t >= START).collect();
+        spans.retain(|t| (30..START).contains(t));
+
+        let at = length / 4 + rng.below((length / 2).max(1) as u64) as usize;
         for i in 0..length {
             if i == at {
                 ops.push(Op::Upgrade);
             }
             if plan.changes.is_empty() || rng.chance(4) {
-                ops.push(Op::Wait(rng.pick(&[1, 7, 30]) * DAY));
+                let seconds = rng.pick(&[1, 7, 30]) * DAY;
+                now += seconds;
+                ops.push(Op::Wait(seconds));
                 continue;
             }
+            if rng.chance(12) {
+                let soon = now + 10..now + 400 * DAY;
+                let soon: Vec<u64> = moments.iter().copied().filter(|m| soon.contains(m)).collect();
+                if !soon.is_empty() {
+                    let time = rng.pick(&soon) + rng.pick(&[0, 1, 2]) - 1;
+                    ops.push(Op::Until(time));
+                    now = time - 5;
+                }
+            }
             let f = &plan.changes[rng.below(plan.changes.len() as u64) as usize];
-            ops.push(Op::Call(random_call(&pool, rng, f, &plan.names).expect("it worked before")));
+            let call = random_call(&pool, rng, f, &plan.names).expect("it worked before");
+            now += 5;
+            let mut used = spans.clone();
+            call.args.iter().for_each(|a| times(a, &mut used));
+            moments.extend(used.iter().map(|t| if *t < START { now + t } else { *t }));
+            ops.push(Op::Call(call));
         }
         ops
     }
@@ -508,35 +685,44 @@ impl Spec for Compare {
     fn kind<'a>(&self, op: &'a Op) -> &'a str {
         match op {
             Op::Upgrade => "upgrade",
-            Op::Wait(_) => "wait",
+            Op::Wait(_) | Op::Until(_) => "wait",
+            Op::Start(..) => "start",
             Op::Call(call) => &call.function,
         }
     }
 
-    fn accepted_difference(&self, old: &[String], new: &[String]) -> &'static str {
-        match (old.first() == new.first(), old.get(1) == new.get(1)) {
-            (false, _) => "signatures",
-            (_, false) => "return value",
-            _ => "events",
-        }
+    fn accepted_difference(&self, old: &[String], new: &[String]) -> String {
+        let differs = |i: usize| old.get(i) != new.get(i);
+        let events = old.get(3..) != new.get(3..);
+        let parts = [
+            (differs(0), "signatures"),
+            (differs(1), "return value"),
+            (events, "events"),
+            (differs(2) && !differs(1) && !events, "types"),
+        ];
+        parts.iter().filter(|p| p.0).map(|p| p.1).collect::<Vec<_>>().join(", ")
     }
 
-    fn known(&self, signature: &str) -> bool {
-        let known = self.0.seen.contains(signature);
-        if known {
-            self.0.met.lock().expect("no panic while comparing").insert(signature.into());
-        }
-        known
+    fn news(&self, signature: &str) -> News {
+        self.0.news(signature)
+    }
+
+    fn idle(&self) -> Op {
+        Op::Wait(5)
     }
 }
 
 impl Plan {
-    /// Functions that read something else right after the upgrade.
-    pub fn changed_reads(self: &Arc<Self>, seed: u64, length: usize) -> BTreeSet<String> {
-        let mut ops = Compare(self.clone()).sequence(&mut Rng::new(seed), length);
-        let at = ops.iter().position(|op| matches!(op, Op::Upgrade)).expect("every history has one");
-        ops.truncate(at + 1);
-        trace(self, &ops).1.into_iter().map(|[read, ..]| function_of(&read).to_string()).collect()
+    /// `constructor(admin: alice, cap: 1000)`
+    pub fn start_text(&self, i: usize) -> String {
+        let start = &self.starts[i];
+        let (name, args) = match &start.first {
+            Some(first) => (first.function.as_str(), &first.args),
+            None => ("__constructor", &start.constructor),
+        };
+        let inputs = self.old.function(name).map_or(&[][..], |f| &f.inputs);
+        let args = inputs.iter().zip(args).map(|((n, _), a)| format!("{n}: {}", show(a, &self.names)));
+        format!("{}({})", name.trim_start_matches('_'), args.collect::<Vec<_>>().join(", "))
     }
 }
 
@@ -546,18 +732,35 @@ pub struct Step {
     pub outcomes: [Outcome; 2],
 }
 
-/// Runs a sequence again and keeps every step, and the reads that differ in the
-/// end as (read, old, new).
+/// Runs a history again and keeps every step, and the reads that differ in the
+/// end as (read, old, new). Unless the upgrade is the last step, that leaves out
+/// what the upgrade had already changed by itself.
 pub fn trace(plan: &Arc<Plan>, ops: &[Op]) -> (Vec<Step>, Vec<[String; 3]>) {
     let mut sides = [plan.side(false), plan.side(true)];
-    let steps = ops
-        .iter()
-        .map(|op| Step { op: format!("{op:?}"), outcomes: [sides[0].apply(op), sides[1].apply(op)] })
-        .collect();
-    let (old, new) = (sides[0].state(), sides[1].state());
-    let differ = old.into_iter().filter_map(|(key, o)| {
-        let n = new.get(&key).cloned().unwrap_or_default();
-        (o != n).then_some([key, o, n])
-    });
-    (steps, differ.collect())
+    let differ = |sides: &mut [Running; 2]| -> Vec<[String; 3]> {
+        let (old, new) = (sides[0].state(), sides[1].state());
+        let keys: BTreeSet<_> = old.keys().chain(new.keys()).collect();
+        let get = |s: &State, key: &String| s.get(key).cloned().unwrap_or("nothing".into());
+        let rows = keys.iter().map(|key| [key.to_string(), get(&old, key), get(&new, key)]);
+        rows.filter(|[_, o, n]| o != n).collect()
+    };
+    let (mut steps, mut before, mut waited) = (vec![], BTreeSet::new(), 0);
+    for (i, op) in ops.iter().enumerate() {
+        let outcomes = [sides[0].apply(op), sides[1].apply(op)];
+        if let Op::Wait(seconds) = op {
+            waited += seconds;
+            if matches!(ops.get(i + 1), Some(Op::Wait(_))) {
+                continue;
+            }
+        }
+        let text = if waited > 0 { format!("{:?}", Op::Wait(waited)) } else { format!("{op:?}") };
+        waited = 0;
+        steps.push(Step { op: text, outcomes });
+        if matches!(op, Op::Upgrade) && i + 1 < ops.len() {
+            before = differ(&mut sides).iter().map(|r| function_of(&r[0]).to_string()).collect();
+        }
+    }
+    let mut reads = differ(&mut sides);
+    reads.retain(|r| !before.contains(function_of(&r[0])));
+    (steps, reads)
 }
