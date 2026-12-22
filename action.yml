@@ -1,0 +1,77 @@
+name: equalport
+description: Shows what an upgrade changes in the behaviour of a Soroban contract
+inputs:
+  old:
+    description: The .wasm that is live now
+    required: true
+  new:
+    description: The .wasm you want to upgrade to
+    required: true
+  expect:
+    description: File with the differences you meant, one per line
+  init:
+    description: Arguments for the constructor, as JSON
+  after:
+    description: >-
+      Call right after the upgrade, such as migrate {"operator": "alice"}
+  histories:
+    description: Number of random histories to try
+    default: "300"
+  version:
+    description: Release of equalport to use
+    default: "v0.1.0"
+outputs:
+  result:
+    description: same (no unexpected difference), different, or failed (it could not compare)
+    value: ${{ steps.compare.outputs.result }}
+  report:
+    description: Path of the report in Markdown
+    value: ${{ steps.compare.outputs.report }}
+runs:
+  using: composite
+  steps:
+    - id: compare
+      shell: bash
+      # Inputs go through the environment, so that none of them can be run as a command.
+      env:
+        OLD: ${{ inputs.old }}
+        NEW: ${{ inputs.new }}
+        EXPECT: ${{ inputs.expect }}
+        INIT: ${{ inputs.init }}
+        AFTER: ${{ inputs.after }}
+        HISTORIES: ${{ inputs.histories }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) file=equalport-x86_64-unknown-linux-gnu.tar.gz ;;
+          Linux-ARM64) file=equalport-aarch64-unknown-linux-gnu.tar.gz ;;
+          macOS-ARM64) file=equalport-aarch64-apple-darwin.tar.gz ;;
+          macOS-X64) file=equalport-x86_64-apple-darwin.tar.gz ;;
+          Windows-X64) file=equalport-x86_64-pc-windows-msvc.zip ;;
+          *) echo "::error::There is no download of equalport for $RUNNER_OS $RUNNER_ARCH"; exit 2 ;;
+        esac
+        folder=$(mktemp -d)
+        for f in "$file" SHA256SUMS; do
+          curl -fsSL --retry 3 -o "$folder/$f" "https://github.com/equalport/equalport/releases/download/$VERSION/$f"
+        done
+        (
+          cd "$folder"
+          grep " [ *]$file\$" SHA256SUMS > sum
+          if command -v sha256sum > /dev/null; then sha256sum -c sum; else shasum -a 256 -c sum; fi
+          case "$file" in *.zip) unzip -q "$file" ;; *) tar -xzf "$file" ;; esac
+        )
+
+        report="$folder/report.md"
+        options=(--histories "$HISTORIES" --markdown "$report")
+        if [ -n "$EXPECT" ]; then options+=(--expect "$EXPECT"); fi
+        if [ -n "$INIT" ]; then options+=(--init "$INIT"); fi
+        if [ -n "$AFTER" ]; then options+=(--after "$AFTER"); fi
+        code=0
+        "$folder/equalport" "$OLD" "$NEW" "${options[@]}" || code=$?
+        case "$code" in 0) result=same ;; 1) result=different ;; *) result=failed ;; esac
+        echo "result=$result" >> "$GITHUB_OUTPUT"
+        if [ -f "$report" ]; then
+          echo "report=$report" >> "$GITHUB_OUTPUT"
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$code"

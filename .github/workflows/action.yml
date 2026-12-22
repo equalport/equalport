@@ -1,0 +1,36 @@
+# Runs the action with the published downloads.
+name: Action
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  try:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: ./
+        with:
+          old: demo/vault_v1.wasm
+          new: demo/vault_v2_fixed.wasm
+      - id: mistake
+        continue-on-error: true
+        uses: ./
+        with:
+          old: demo/vault_v1.wasm
+          new: demo/vault_v2.wasm
+      - shell: bash
+        env:
+          OUTCOME: ${{ steps.mistake.outcome }}
+          RESULT: ${{ steps.mistake.outputs.result }}
+        run: test "$OUTCOME $RESULT" = "failure different"

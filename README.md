@@ -27,13 +27,37 @@ tool looks for first.
 
 ## Install
 
-You need [Rust](https://rustup.rs) 1.91 or newer.
+There is nothing to build and you do not need Rust.
+
+**Linux or Mac**
+
+```sh
+curl -fLO https://github.com/equalport/equalport/releases/latest/download/equalport-$(uname -m | sed s/arm64/aarch64/)-$(uname -s | sed 's/Linux/unknown-linux-gnu/;s/Darwin/apple-darwin/').tar.gz
+tar -xzf equalport-*.tar.gz equalport
+./equalport demo
+```
+
+**Windows**, in PowerShell
+
+```powershell
+curl.exe -fLO https://github.com/equalport/equalport/releases/latest/download/equalport-x86_64-pc-windows-msvc.zip
+Expand-Archive equalport-x86_64-pc-windows-msvc.zip equalport
+.\equalport\equalport.exe demo
+```
+
+On Linux it needs glibc 2.35, so Ubuntu 22.04, Debian 12 or newer. The programs are not
+signed by Apple or Microsoft. When you download them with a browser instead, your computer
+may refuse to start them. `SHA256SUMS` on the
+[release page](https://github.com/equalport/equalport/releases) has their checksums, and
+GitHub built them from this code with [this workflow](.github/workflows/release.yml).
+
+Or build it yourself with [Rust](https://rustup.rs) 1.91 or newer, which takes a few minutes:
 
 ```sh
 cargo install --git https://github.com/equalport/equalport
 ```
 
-Building takes a few minutes, once.
+The examples below assume that `equalport` is on your `PATH`.
 
 ## Start
 
@@ -82,13 +106,42 @@ For the main network the Stellar CLI wants an RPC address of your own first:
 People are called `alice`, `bob`, `carol` and `dave`, and there are two tokens,
 `token_a` and `token_b`. `equalport --help` lists the rest.
 
-### In CI
+### On every pull request
 
-```sh
-equalport old.wasm new.wasm --expect upgrade.txt --markdown report.md
+This GitHub Action compares the contract of a pull request with the one on the branch it
+goes to. Save it as `.github/workflows/upgrade.yml` and put in the name of your contract:
+
+```yaml
+name: Upgrade
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  equalport:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: new }
+      - uses: actions/checkout@v5
+        with: { path: old, ref: "${{ github.base_ref }}" }
+      - run: (cd new && rustup target add wasm32v1-none)
+      - uses: stellar/stellar-cli@v30.1.0
+      - run: (cd old && stellar contract build --out-dir ../old-wasm)
+      - run: (cd new && stellar contract build --out-dir ../new-wasm)
+      - uses: equalport/equalport@v0.1.0
+        with:
+          old: old-wasm/my_contract.wasm
+          new: new-wasm/my_contract.wasm
 ```
 
-The report fits in a pull request comment. `--json` writes the same for programs.
+The report appears in the summary of the run, and the check fails when there is a
+difference. Did you mean it? Add its title to a file in your repository and pass
+`expect: new/upgrade.txt`. If your main branch is ahead of what is live, compare with the
+tag of the live version instead: `ref: v1.0.0`. The other inputs are in
+[action.yml](action.yml).
+
+Somewhere else, `equalport old.wasm new.wasm --markdown report.md` writes the same report.
+`--json` is for programs.
 
 ## Does it find real mistakes?
 
