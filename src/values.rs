@@ -157,6 +157,15 @@ impl Pool<'_> {
         }
     }
 
+    /// For a start: the name of an address does not always say that it has to be
+    /// a token, and a contract without its token refuses everything.
+    pub fn any_or_token(&self, rng: &mut Rng, t: &Type, name: &str) -> Result<ScVal, String> {
+        if matches!(t, Type::Address) && !self.tokens.is_empty() && rng.chance(25) {
+            return Ok(ScVal::Address(self.tokens[rng.below(self.tokens.len() as u64) as usize].clone()));
+        }
+        self.any(rng, t, name)
+    }
+
     fn address(&self, rng: &mut Rng, name: &str) -> ScAddress {
         let pick = |rng: &mut Rng, from: &[ScAddress]| from[rng.below(from.len() as u64) as usize].clone();
         if names_a_token(name) && !self.tokens.is_empty() && rng.chance(90) {
@@ -266,7 +275,7 @@ fn amount(rng: &mut Rng) -> i128 {
     }
 }
 
-fn number(t: &Type, n: i128) -> Option<ScVal> {
+pub fn number(t: &Type, n: i128) -> Option<ScVal> {
     let (hi, lo) = ((n >> 64) as i64, n as u64);
     let sign = if n < 0 { u64::MAX } else { 0 };
     Some(match t {
@@ -371,6 +380,21 @@ pub fn times(value: &ScVal, out: &mut Vec<u64>) {
         ScVal::U32(n) if *n >= 12 => out.push(LEDGER_SECONDS * *n as u64),
         ScVal::Vec(Some(items)) => items.iter().for_each(|i| times(i, out)),
         ScVal::Map(Some(entries)) => entries.iter().for_each(|e| times(&e.val, out)),
+        _ => {}
+    }
+}
+
+/// Every whole number inside `value`.
+pub fn numbers(value: &ScVal, out: &mut Vec<i128>) {
+    match value {
+        ScVal::U32(n) => out.push(*n as i128),
+        ScVal::I32(n) => out.push(*n as i128),
+        ScVal::U64(n) => out.push(*n as i128),
+        ScVal::I64(n) => out.push(*n as i128),
+        ScVal::I128(n) => out.push(((n.hi as i128) << 64) | n.lo as i128),
+        ScVal::U128(n) if n.hi >> 63 == 0 => out.push(((n.hi as i128) << 64) | n.lo as i128),
+        ScVal::Vec(Some(items)) => items.iter().for_each(|i| numbers(i, out)),
+        ScVal::Map(Some(entries)) => entries.iter().for_each(|e| numbers(&e.val, out)),
         _ => {}
     }
 }

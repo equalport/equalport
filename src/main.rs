@@ -35,7 +35,7 @@ Options:
   --after 'FN JSON'   Call this right after the upgrade, for example
                       'migrate {\"operator\": \"alice\"}'. Can be repeated.
   --expect FILE       Differences you meant, one per line, as the report prints them.
-  --histories N       Number of random histories to try (default 100)
+  --histories N       Number of random histories to try (default 300)
   --length N          Calls in one history (default 40)
   --seed N            First history (default 0)
   --network NAME      Network for a deployed contract (default mainnet)
@@ -68,7 +68,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         init: serde_json::json!({}),
         after: vec![],
         expect: None,
-        histories: 100,
+        histories: 300,
         length: 40,
         seed: 0,
         network: "mainnet".into(),
@@ -202,6 +202,9 @@ fn start() -> Result<ExitCode, String> {
         }
         _ => return Err("give two versions: equalport old.wasm new.wasm".into()),
     };
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        eprintln!("Comparing. This can take a minute.\n");
+    }
     let report = compare(&o, old, new)?;
     print!("{}", report.text());
     let save = |path: &Option<String>, text: String| match path {

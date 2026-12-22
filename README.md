@@ -7,14 +7,14 @@ the old version, upgrades it in place, and goes on with the same calls on a copy
 that was not upgraded. Every difference comes back as a short example.
 
 ```console
-$ equalport old.wasm new.wasm
+$ equalport demo
 
-1) upgrade: different balance  (seed 18)
-  1. deposit(alice, 400000000)  ok
+1) upgrade: different balance  (seed 6)
+  1. deposit(carol, 17)  ok
   2. ---- upgrade in place ----
   Then:
-     balance(alice)
-       old: 400000000
+     balance(carol)
+       old: 17
        new: refused: a crash
 ```
 
@@ -32,6 +32,8 @@ You need [Rust](https://rustup.rs) 1.91 or newer.
 ```sh
 cargo install --git https://github.com/OWNER/equalport
 ```
+
+Building takes a few minutes, once.
 
 ## Start
 
@@ -64,12 +66,13 @@ For the main network the Stellar CLI wants an RPC address of your own first:
 | --- | --- |
 | 0 | no unexpected difference found |
 | 1 | differences found |
-| 2 | it could not compare, for example because the contract refused almost every call |
+| 2 | it could not compare, because after the upgrade no call was accepted by both versions, or a file can not be read |
 
 ### When it needs help
 
-- **The constructor needs special values.** It makes them up, tries several and
-  keeps the ones with which most functions work. Give your own with
+- **The constructor needs special values.** It makes them up and keeps three sets
+  with which most functions work. Look at them in the report: a value that makes no
+  sense can hide a mistake. Give your own with
   `--init '{"admin": "alice", "decimals": 7}'`. What you leave out is still made up.
 - **Your upgrade has a migration.** `--after 'migrate {"operator": "alice"}'` calls it
   right after the upgrade.
@@ -99,15 +102,21 @@ OpenZeppelin has written migrations for them.
 | v0.7.3 to v0.8.0, `fungible-capped` | total supply reads 0, and more can be minted than the cap allows | [#889](https://github.com/OpenZeppelin/stellar-contracts/issues/889), [#933](https://github.com/OpenZeppelin/stellar-contracts/pull/933) |
 | v0.8.0 to v0.9.0-rc.1, `fungible-votes` | votes can not be read, and mint, burn, transfer and delegate fail | [#1049](https://github.com/OpenZeppelin/stellar-contracts/pull/1049) |
 
-- 15 example contracts compared with themselves: no false alarm. One of them,
+- 15 example contracts of v0.7.3 compared with themselves: no false alarm. One of them,
   `merkle-voting`, could not be compared, because random calls never have a valid
   proof.
-- 28 mistakes planted in a small token: 27 found. The one it missed is that
-  balances are no longer kept alive. 4 rewrites that change nothing: no alarm. We
-  chose these mistakes ourselves, so read this as a check and not as a score.
-  `tools/mutants.py` repeats it.
+- A blind trial: another AI session wrote six contracts, such as an auction and a loan,
+  with 6 good and 12 bad upgrades, without seeing how equalport works. It found 9 of
+  the 11 mistakes that turned out to be real, and raised no false alarm. It could not
+  compare one contract without `--init`. We then improved it on the two it missed.
+- 28 mistakes planted in a small token: 27 found. The one it missed is that balances are
+  no longer kept alive. 4 rewrites that change nothing: no alarm. We chose these
+  ourselves.
 
-A run took between 1 and 20 seconds on a machine with 4 cores.
+`tools/openzeppelin.sh` and `tools/mutants.py` repeat the first two and the last. The
+trial was one run on contracts written by an AI, so do not read it as a rate for yours.
+
+A run takes between a second and a minute on a machine with 4 cores.
 
 ## What it does not do
 
@@ -117,12 +126,15 @@ No difference found is **not** proof that an upgrade is safe. This is not an aud
   your deployed contract.
 - It does not know other contracts that yours depends on, such as a price feed or a
   pool. It only brings two ordinary tokens.
-- It does not compare how long stored data stays alive, or whether a call still fits
-  in the limits of the network. It does mention a changed number of instructions.
+- It does not compare how long stored data stays alive. Of the limits of the network it
+  only checks the number of instructions.
 - Signatures are always given. It compares who has to sign, not who should.
 - The more a contract asks of its arguments, the less gets compared. Of a deployed
   lending pool it compared 14 of 26 functions. The first line says how many, and
   "Not compared" says which ones were left.
+- It tries times and amounts exactly on, just before and just after the ones it sees in
+  arguments and in what the contract shows. Boundaries that are nowhere to be seen are
+  found only by luck.
 - Functions that were added, removed or got another interface are listed, not run.
 
 ## Other tools
@@ -140,9 +152,9 @@ Use them next to this one. What they do is described as their own pages do on
 ## Made with AI
 
 The code and this text were written by Claude, an AI model, on behalf of the people
-behind equalport. No independent developer has reviewed it yet. That is why the tests,
-the planted mistakes and the commands behind every number above are in this repository.
-Please check them, and tell us what is wrong.
+behind equalport. No independent developer has reviewed it yet. That is why the tests, the
+planted mistakes and the scripts are in this repository. Please check them, and tell us
+what is wrong.
 
 ## Contributing
 

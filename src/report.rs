@@ -147,10 +147,17 @@ impl Report {
 
     fn headline(&self) -> String {
         match self.findings.len() {
-            0 if self.inconclusive() => "Could not compare: too few calls were accepted".into(),
+            0 if self.inconclusive() => {
+                "Could not compare: after the upgrade, no call was accepted by both versions".into()
+            }
             0 => {
                 let (compared, all) = self.compared();
-                format!("No unexpected difference found in {compared} of {all} functions")
+                let left: Vec<_> = self.never_accepted().into_iter().chain(self.never_after()).collect();
+                let left = match left.len() {
+                    1..=6 => format!(", without {}", left.join(", ")),
+                    _ => String::new(),
+                };
+                format!("No unexpected difference found in {compared} of {all} functions{left}")
             }
             1 => "1 difference found".into(),
             n => format!("{n} differences found"),
@@ -161,12 +168,19 @@ impl Report {
     /// upgrade, and all of them.
     fn compared(&self) -> (usize, usize) {
         let calls = self.tried.values().filter(|t| t.after > 0).count();
-        let all = self.plan.old.functions.iter().filter(|f| f.name != "__constructor");
+        let all = self.plan.old.functions.iter();
+        let all = all.filter(|f| f.name != "__constructor" && !self.only_starts(&f.name));
         (calls + self.reads().len(), all.count())
     }
 
+    /// An `initialize` that is refused a second time, as it should be.
+    fn only_starts(&self, name: &str) -> bool {
+        let first = self.plan.starts[0].first.as_ref();
+        first.is_some_and(|c| c.function == name) && self.tried.get(name).is_some_and(|t| t.accepted == 0)
+    }
+
     fn never_accepted(&self) -> Vec<&str> {
-        self.tried.iter().filter(|(_, t)| t.accepted == 0).map(|(n, _)| n.as_str()).collect()
+        self.tried.iter().filter(|(n, t)| t.accepted == 0 && !self.only_starts(n)).map(|(n, _)| n.as_str()).collect()
     }
 
     /// Accepted before the upgrade, but by at least one version never after it.
@@ -288,6 +302,9 @@ impl Report {
     }
 
     fn closing(&self) -> String {
+        if self.inconclusive() {
+            return "The made-up values probably make no sense for this contract. Give your own with --init.".into();
+        }
         if self.findings.is_empty() {
             return LIMITS.into();
         }
@@ -310,7 +327,7 @@ impl Report {
         add("Expected differences", self.plan.expected.iter().map(expected).collect());
         add("Interface", self.interface.clone());
         let mut tried = vec![format!(
-            "{} random histories of {} calls from seed {}, in {:.1} s",
+            "{} random histories of {} calls from seed {}, in {:.1} s; every call takes 5 seconds on the network",
             self.tries.histories,
             self.tries.length,
             self.tries.seed,
@@ -419,7 +436,11 @@ fn different(old: &Outcome, new: &Outcome, long: impl Fn(&Outcome, bool) -> Vec<
         return (first(old, &a), first(new, &b));
     }
     let only = |x: &[String], y: &[String], none: &str| {
-        let rest: Vec<_> = x.iter().filter(|p| !y.contains(p)).cloned().collect();
+        let mut rest: Vec<_> = x.iter().filter(|p| !y.contains(p)).cloned().collect();
+        // The types only matter when everything else looks the same.
+        if rest.iter().chain(y.iter().filter(|p| !x.contains(p))).any(|p| !p.starts_with("types ")) {
+            rest.retain(|p| !p.starts_with("types "));
+        }
         if rest.is_empty() { none.to_string() } else { rest.join("; ") }
     };
     (only(&a, &b, "nothing extra"), only(&b, &a, "nothing extra"))
