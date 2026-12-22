@@ -34,4 +34,10 @@ It should find 27 of 28 and raise no alarm on the 4 harmless rewrites.
 The demo contracts are in `demo/`. After changing them, run `stellar contract build` there
 and copy the three `.wasm` files from `demo/target/wasm32v1-none/release/` to `demo/`.
 
+## A new release
+
+Put the version in `Cargo.toml`, `action.yml` and the example in the README, and push a tag
+such as `v0.1.0`. GitHub then builds the downloads and makes a draft release. Look at it and
+publish it. The Action workflow then runs the action with these downloads.
+
 Wrote your change with AI? Fine. Say so, and only send what you have run yourself.

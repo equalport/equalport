@@ -1,0 +1,87 @@
+# Builds the downloads. A tag makes a draft release, which a person looks at and publishes.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu there is, so that it also runs on older systems. A static
+          # build with musl runs everywhere, but took five times as long to compare.
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm }
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15-intel }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2025 }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: "1.100.1"
+      # Windows computers do not always have the C library of Visual Studio.
+      RUSTFLAGS: ${{ matrix.runner == 'windows-2025' && '-C target-feature=+crt-static' || '' }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal --target "$TARGET"
+      - run: cargo test --release --locked --target "$TARGET"
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Pack
+        run: |
+          mkdir pack
+          python3 tools/licenses.py "$TARGET" > pack/THIRD-PARTY-LICENSES.txt
+          cp LICENSE README.md pack/
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "target/$TARGET/release/equalport.exe" pack/
+            (cd pack && 7z a "../equalport-$TARGET.zip" .)
+          else
+            cp "target/$TARGET/release/equalport" pack/
+            (cd pack && tar -czf "../equalport-$TARGET.tar.gz" *)
+          fi
+      - name: Try what was packed
+        run: |
+          mkdir try && cd try
+          if [ "$RUNNER_OS" = Windows ]; then unzip -q ../equalport-*.zip; else tar -xzf ../equalport-*.tar.gz; fi
+          ./equalport demo fixed
+          code=0; ./equalport demo || code=$?
+          test "$code" = 1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: equalport-${{ matrix.target }}
+          path: equalport-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: downloads
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          grep -qx "version = \"${TAG#v}\"" Cargo.toml
+          grep -q "default: \"$TAG\"" action.yml
+          cd downloads
+          sha256sum equalport-* > SHA256SUMS
+          gh release create "$TAG" --draft --verify-tag --title "equalport ${TAG#v}" --notes-file ../.github/release-notes.md equalport-* SHA256SUMS
