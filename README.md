@@ -62,7 +62,7 @@ Or pick the file yourself:
 
 On Linux it needs glibc 2.35, so Ubuntu 22.04, Debian 12 or newer. The programs are not
 signed by Apple or Microsoft, so your computer may refuse to start a file that you downloaded
-with a browser. The lines above avoid that. `SHA256SUMS` on the
+with a browser. The lines above usually avoid that. `SHA256SUMS` on the
 [release page](https://github.com/equalport/equalport/releases) has their checksums, and
 GitHub built them from this code with [this workflow](.github/workflows/release.yml).
 
