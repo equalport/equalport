@@ -36,8 +36,9 @@ and copy the three `.wasm` files from `demo/target/wasm32v1-none/release/` to `d
 
 ## A new release
 
-Put the version in `Cargo.toml`, `action.yml` and the example in the README, and push a tag
-such as `v0.1.0`. GitHub then builds the downloads and makes a draft release. Look at it and
-publish it. The Action workflow then runs the action with these downloads.
+Put the version in `Cargo.toml`, `action.yml` and the example in the README, and push that
+to the `release` branch. GitHub then builds the downloads and makes a draft release. Look
+at it and publish it, which also creates the tag. The Action workflow then runs the action
+with these downloads. Bring `main` up to date last, so that it never names a missing release.
 
 Wrote your change with AI? Fine. Say so, and only send what you have run yourself.

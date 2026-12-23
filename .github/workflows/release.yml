@@ -1,9 +1,9 @@
-# Builds the downloads. A tag makes a draft release, which a person looks at and publishes.
+# Builds the downloads for what is on the `release` branch, and makes a draft release.
+# A person looks at the draft and publishes it. That creates the tag.
 name: Release
 on:
   push:
-    tags: ["v*"]
-  workflow_dispatch:
+    branches: [release]
 
 permissions:
   contents: read
@@ -63,7 +63,6 @@ jobs:
           if-no-files-found: error
 
   draft:
-    if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -78,10 +77,9 @@ jobs:
           merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
-          grep -qx "version = \"${TAG#v}\"" Cargo.toml
+          TAG=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
           grep -q "default: \"$TAG\"" action.yml
           cd downloads
           sha256sum equalport-* > SHA256SUMS
-          gh release create "$TAG" --draft --verify-tag --title "equalport ${TAG#v}" --notes-file ../.github/release-notes.md equalport-* SHA256SUMS
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "equalport ${TAG#v}" --notes-file ../.github/release-notes.md equalport-* SHA256SUMS
