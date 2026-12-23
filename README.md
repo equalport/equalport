@@ -1,10 +1,17 @@
 # equalport
 
-**See what an upgrade changes in the behaviour of your Soroban contract, before you upgrade.**
+**See what an upgrade changes in your Soroban contract, before you upgrade.**
 
-Give it the old and the new `.wasm`. It fills a contract with random history on
-the old version, upgrades it in place, and goes on with the same calls on a copy
-that was not upgraded. Every difference comes back as a short example.
+Give equalport the old and the new version of your Stellar smart contract. It shows you a
+short sequence of calls where they behave differently. Free, open source, and it runs on
+your own computer.
+
+[Download](#install) · [Use it on your contract](#start) · [GitHub Action](#on-every-pull-request) · [Real mistakes it found](#does-it-find-real-mistakes) · [What it does not do](#what-it-does-not-do)
+
+![Two copies of a contract get the same calls. Carol deposits 17, and one copy is upgraded. When she looks up her balance, the old version answers 17 and the new version crashes.](docs/example.png)
+
+That is the built-in demo, a small contract with a mistake we planted. This is what it prints
+first. `equalport demo fixed` shows the same upgrade without the mistake.
 
 ```console
 $ equalport demo
@@ -18,16 +25,14 @@ $ equalport demo
        new: refused: a crash
 ```
 
-There is nothing to configure and there are no scenarios to write. It reads the
-functions and types from the contract itself.
-
-Unit tests usually start with an empty contract, so they do not notice that the
-new version can no longer read what the old one stored. That is the mistake this
-tool looks for first.
+Unit tests usually start with an empty contract, so they do not notice that the new
+version can no longer read what the old one stored. That is the mistake this tool looks
+for first.
 
 ## Install
 
-There is nothing to build and you do not need Rust.
+There is nothing to build and you do not need Rust. These lines download it and run the
+demo.
 
 **Linux or Mac**
 
@@ -45,9 +50,19 @@ Expand-Archive equalport-x86_64-pc-windows-msvc.zip equalport
 .\equalport\equalport.exe demo
 ```
 
+Or pick the file yourself:
+
+| Your computer | Download |
+| --- | --- |
+| Windows | [Download .zip](https://github.com/equalport/equalport/releases/latest/download/equalport-x86_64-pc-windows-msvc.zip) |
+| Mac with an M chip | [Download .tar.gz](https://github.com/equalport/equalport/releases/latest/download/equalport-aarch64-apple-darwin.tar.gz) |
+| Mac with an Intel chip | [Download .tar.gz](https://github.com/equalport/equalport/releases/latest/download/equalport-x86_64-apple-darwin.tar.gz) |
+| Linux | [Download .tar.gz](https://github.com/equalport/equalport/releases/latest/download/equalport-x86_64-unknown-linux-gnu.tar.gz) |
+| Linux on ARM | [Download .tar.gz](https://github.com/equalport/equalport/releases/latest/download/equalport-aarch64-unknown-linux-gnu.tar.gz) |
+
 On Linux it needs glibc 2.35, so Ubuntu 22.04, Debian 12 or newer. The programs are not
-signed by Apple or Microsoft. When you download them with a browser instead, your computer
-may refuse to start them. `SHA256SUMS` on the
+signed by Apple or Microsoft, so your computer may refuse to start a file that you downloaded
+with a browser. The lines above avoid that. `SHA256SUMS` on the
 [release page](https://github.com/equalport/equalport/releases) has their checksums, and
 GitHub built them from this code with [this workflow](.github/workflows/release.yml).
 
@@ -61,13 +76,11 @@ The examples below assume that `equalport` is on your `PATH`.
 
 ## Start
 
-```sh
-equalport demo          # an upgrade with a mistake in it
-equalport demo fixed    # the same upgrade without the mistake
-```
+There is nothing to configure and there are no scenarios to write. It reads the functions
+and types from the contract itself, fills it with random history on the old version,
+upgrades one of two copies in place, and goes on with the same calls on both.
 
-Then your own contract. Build the version that is live now, keep the file, and
-build the new version:
+Build the version that is live now, keep the file, and build the new version:
 
 ```sh
 git checkout v1 && stellar contract build --out-dir old
