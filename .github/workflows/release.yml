@@ -52,7 +52,7 @@ jobs:
       - name: Try what was packed
         run: |
           mkdir try && cd try
-          if [ "$RUNNER_OS" = Windows ]; then unzip -q ../equalport-*.zip; else tar -xzf ../equalport-*.tar.gz; fi
+          if [ "$RUNNER_OS" = Windows ]; then /c/Windows/System32/tar.exe -xf ../equalport-*.zip; else tar -xzf ../equalport-*.tar.gz; fi
           ./equalport demo fixed
           code=0; ./equalport demo || code=$?
           test "$code" = 1

@@ -58,7 +58,7 @@ runs:
           cd "$folder"
           grep " [ *]$file\$" SHA256SUMS > sum
           if command -v sha256sum > /dev/null; then sha256sum -c sum; else shasum -a 256 -c sum; fi
-          case "$file" in *.zip) unzip -q "$file" ;; *) tar -xzf "$file" ;; esac
+          case "$file" in *.zip) /c/Windows/System32/tar.exe -xf "$file" ;; *) tar -xzf "$file" ;; esac
         )
 
         report="$folder/report.md"
