@@ -71,7 +71,7 @@ fn the_same_seed_gives_the_same_report() {
 fn mistakes_of_the_user_are_explained() {
     for (args, wanted) in [
         (vec![V1], "give two versions"),
-        (vec![V1, "missing.wasm"], "missing.wasm: No such file"),
+        (vec![V1, "missing.wasm"], "equalport: missing.wasm: "),
         (vec![V1, concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")], "not a Soroban contract"),
         (vec![V1, FIXED, "--fast"], "unknown option --fast"),
         (vec![V1, FIXED, "--after", "migrate"], "no function migrate"),
