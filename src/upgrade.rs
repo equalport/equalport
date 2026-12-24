@@ -598,6 +598,8 @@ impl Running {
         };
         let mut signers: Vec<_> = receipt.signers.iter().map(signed).collect();
         signers.sort();
+        // Asking the same person twice for this very call is asking once.
+        signers.dedup_by(|a, b| a == b && !a.contains(' '));
         let (mut types, mut events) = (vec![shape(&receipt.value)], vec![]);
         for e in &receipt.events {
             let list = |v: &[ScVal]| v.iter().map(|v| show(v, names)).collect::<Vec<_>>().join(", ");
