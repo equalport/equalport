@@ -38,6 +38,8 @@ const REPLACING: u64 = 30;
 const OTHER: &[u8] = include_bytes!("../demo/vault_v1.wasm");
 /// The contract that is compared.
 const ITSELF: &str = "this_contract";
+/// The hash of the code of either version, see [`Running::without_hash`].
+const OWN_CODE: &str = "its_own_code";
 
 /// Functions that replace the code. Random arguments make no sense for them. They
 /// need the hash of the new code, which `upgrade_delay` does not.
@@ -107,6 +109,8 @@ pub struct Plan {
     pub old: Contract,
     pub new: Contract,
     pub names: Names,
+    /// The hashes of both versions, as values are shown.
+    pub hashes: [String; 2],
     /// Ways to start, the liveliest first.
     pub starts: Vec<Start>,
     pub with_tokens: bool,
@@ -376,6 +380,7 @@ impl Plan {
         let after = after.iter().map(|a| parse_after(&new, &names, a)).collect::<Result<_, _>>()?;
 
         let mut plan = Self {
+            hashes: [&old, &new].map(|version| format!("0x{}", version.sha256())),
             old,
             new,
             names,
@@ -615,6 +620,12 @@ impl Running {
         Outcome::Ok(vec![])
     }
 
+    /// A contract that shows the hash of its own code shows another one after every
+    /// upgrade, and that says nothing.
+    fn without_hash(&self, text: String) -> String {
+        self.plan.hashes.iter().fold(text, |text, hash| text.replace(hash, OWN_CODE))
+    }
+
     /// Who signed, what came back, the types of that, and the events.
     fn receipt(&self, receipt: &Receipt, call: &str) -> Vec<String> {
         let names = &self.plan.names;
@@ -644,7 +655,7 @@ impl Running {
             format!("types {}", types.join(", ")),
         ];
         out.extend(events);
-        out
+        out.into_iter().map(|line| self.without_hash(line)).collect()
     }
 
     /// A signed call as text, and the calls inside it.
@@ -724,7 +735,7 @@ impl Side<Op> for Running {
                     }
                     parts.remove(1);
                     state.insert(format!("{} besides its value", read.text), parts.join("; "));
-                    show(&receipt.value, &self.plan.names)
+                    self.without_hash(show(&receipt.value, &self.plan.names))
                 }
                 Err(e) => {
                     let value = format!("{REFUSED}{}", reason(&e));

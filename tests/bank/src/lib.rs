@@ -2,8 +2,10 @@
 //! mistakes in the new version.
 #![no_std]
 use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, BytesN, Env};
+#[cfg(feature = "audited")]
+use soroban_sdk::{vec, IntoVal, Symbol, Val};
 #[cfg(feature = "current")]
-use soroban_sdk::{vec, Executable, IntoVal, Symbol, Val};
+use soroban_sdk::Executable;
 
 #[contracterror]
 #[derive(Clone, Copy)]
@@ -75,6 +77,15 @@ impl Bank {
     #[cfg(feature = "current")]
     pub fn kind(env: Env) -> Kind {
         env.storage().instance().get(&Key::Limit).unwrap()
+    }
+
+    /// The hash of the code that runs now.
+    #[cfg(feature = "current")]
+    pub fn code(env: Env) -> BytesN<32> {
+        match env.current_contract_address().executable() {
+            Some(Executable::Wasm(hash)) => hash,
+            _ => unreachable!(),
+        }
     }
 
     #[cfg(feature = "current")]

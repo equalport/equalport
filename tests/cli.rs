@@ -161,7 +161,7 @@ fn a_contract_that_is_not_there_is_no_crash() {
     let files = [bank("current"), bank("audited")];
     let (code, text) = equalport(&[&files[0], &files[1], init[0], init[1]]);
     assert_eq!(code, 1, "{text}");
-    assert!(text.contains("1 difference found, 4 of 5 functions compared"), "{text}");
+    assert!(text.contains("1 difference found, 5 of 6 functions compared"), "{text}");
     assert!(text.contains("1) deposit: now needs another contract"), "{text}");
     let (code, text) = equalport(&[&files[0], &files[1], "--init", r#"{"admin": "token_a"}"#]);
     assert_eq!(code, 1, "{text}");

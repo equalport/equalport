@@ -1,13 +1,15 @@
 Shows what an upgrade changes in the behaviour of your Soroban contract, before you upgrade.
 
-This version raises fewer false alarms. 0.1.1 was run on 20 upgrades from the main network, and
-3 of the 27 differences it reported came from the values equalport makes up, not from the
-contract. What changed:
+This version raises fewer false alarms. Before it came out, equalport was run on 40 upgrades from
+the main network. It reported 64 differences, and 5 of those were no real change in the contract.
+What changed:
 
 - A call that fails because the other contract does not exist here is no longer reported as a
   crash. When only the new version makes such a call, you see "now needs another contract".
 - `upgrade` gets the code of another contract. Some contracts refuse the code they already have,
   and that looked like a difference.
+- A contract that shows the hash of its own code shows another one after every upgrade. That is
+  no longer reported.
 - A list in the constructor no longer holds the same item twice, unless nothing else works.
 - `--init` takes enums: `"Open"` or `{"Limited": [5]}`.
 - Functions like `upgrade_delay` and `initialize` are no longer taken for functions that replace

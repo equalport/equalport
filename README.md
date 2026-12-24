@@ -182,6 +182,9 @@ OpenZeppelin has written migrations for them.
 - 34 upgrades that really happened on the main network in one week of December 2026: it
   gave a result for 33, with 808 of their 1098 functions compared. The teams were not asked
   whether they meant what it reported.
+- 40 other upgrades from the main network, each of a different contract and picked before the
+  first run. In 28 of them it compared at least half of the functions. It reported 64
+  differences and 5 of those were false alarms. What caused the 5 has been fixed since.
 - 28 mistakes planted in a small token: 27 found. The one it missed is that balances are
   no longer kept alive. 4 rewrites that change nothing: no alarm. These mistakes were
   picked for this project, so they say less than the other tests.
