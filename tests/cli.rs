@@ -106,6 +106,68 @@ fn contracts_of_somebody_else_get_the_right_answer() {
     }
 }
 
+fn bank(version: &str) -> String {
+    format!("{}/tests/bank/{version}.wasm", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// The old version was built with soroban-sdk 23, which writes `Result<(), E>` in
+/// another way. Version 0.1.0 left those functions out and found nothing.
+#[test]
+fn an_older_sdk_and_changed_functions_hide_nothing() {
+    for (version, wanted) in [
+        ("same", "No unexpected difference found in 4 of 4 functions"),
+        ("open_withdraw", "withdraw: different signatures"),
+        ("open_upgrade", "upgrade(): different signatures"),
+        ("no_withdraw", "withdraw: removed"),
+    ] {
+        let (code, text) = equalport(&[&bank("old_sdk"), &bank(version)]);
+        assert_eq!(code, i32::from(version != "same"), "{version}\n{text}");
+        assert!(text.contains(wanted), "{version}\n{text}");
+        assert!(!text.contains("Warning"), "{version}\n{text}");
+    }
+}
+
+#[test]
+fn a_function_can_be_removed_on_purpose() {
+    let file = temporary("removed.txt");
+    std::fs::write(&file, "withdraw: removed\n").unwrap();
+    let (code, text) = equalport(&[&bank("same"), &bank("no_withdraw"), "--expect", &file]);
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("withdraw: removed  (seen)"), "{text}");
+    assert!(text.contains("found in 3 of 4 functions"), "{text}");
+}
+
+#[test]
+fn little_coverage_comes_with_a_warning() {
+    let (code, text) = equalport(&[&bank("same"), V1]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("1) upgrade(): removed"), "{text}");
+    assert!(text.contains("0 of 4 functions compared\n\nWarning: None of the 4 functions"), "{text}");
+}
+
+#[test]
+fn a_constructor_that_never_ends_is_stopped() {
+    let (code, text) = equalport(&[&bank("endless"), &bank("same")]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("more work than the network allows"), "{text}");
+}
+
+#[test]
+fn a_file_for_a_later_protocol_is_explained() {
+    let mut wasm = std::fs::read(bank("same")).unwrap();
+    let name = b"contractenvmetav0";
+    let at = wasm.windows(name.len()).position(|w| w == name).unwrap() + name.len();
+    // The kind of entry comes first, then the protocol.
+    wasm[at + 4..at + 8].copy_from_slice(&99u32.to_be_bytes());
+    let file = temporary("later.wasm");
+    std::fs::write(&file, wasm).unwrap();
+    let (code, text) = equalport(&[&bank("same"), &file]);
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("built for protocol 99"), "{text}");
+}
+
 #[test]
 fn a_title_can_be_copied_from_the_report() {
     let file = temporary("copied.txt");

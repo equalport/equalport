@@ -3,7 +3,13 @@
 use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
-use soroban_sdk::xdr::{Limited, Limits, ReadXdr, ScSpecEntry, ScSpecTypeDef as Type, ScSpecUdtUnionCaseV0 as Case};
+use soroban_sdk::xdr::{
+    Limited, Limits, ReadXdr, ScEnvMetaEntry, ScSpecEntry, ScSpecTypeDef as Type, ScSpecUdtUnionCaseV0 as Case,
+};
+
+/// The newest protocol of the network in this program. See Cargo.toml.
+const PROTOCOL: u32 = 30;
+
 
 pub struct Contract {
     pub label: String,
@@ -14,7 +20,7 @@ pub struct Contract {
     pub errors: BTreeMap<u32, Vec<String>>,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct Function {
     pub name: String,
     pub inputs: Vec<(String, Type)>,
@@ -22,12 +28,6 @@ pub struct Function {
 }
 
 impl Function {
-    /// The same for callers: they do not see the names of the inputs.
-    pub fn same_interface(&self, other: &Self) -> bool {
-        self.inputs.iter().map(|i| &i.1).eq(other.inputs.iter().map(|i| &i.1))
-            && self.outputs == other.outputs
-    }
-
     pub fn signature(&self) -> String {
         let inputs: Vec<_> = self.inputs.iter().map(|(n, t)| format!("{n}: {}", type_name(t))).collect();
         let output = self.outputs.first().map_or(String::new(), |t| format!(" -> {}", type_name(t)));
@@ -37,6 +37,18 @@ impl Function {
 
 impl Contract {
     pub fn read(label: &str, wasm: Vec<u8>) -> Result<Self, String> {
+        // Another protocol can bring functions of the host that are not here.
+        let meta = custom_section(&wasm, "contractenvmetav0").unwrap_or_default();
+        let mut meta = Limited::new(meta.as_slice(), Limits { depth: 200, len: 1 << 10 });
+        if let Ok(ScEnvMetaEntry::ScEnvMetaKindInterfaceVersion(v)) = ScEnvMetaEntry::read_xdr(&mut meta) {
+            if v.protocol > PROTOCOL {
+                return Err(format!(
+                    "{label}: built for protocol {} of the network, and this version of equalport knows {PROTOCOL} \
+                     and older. See if there is a newer one: https://github.com/equalport/equalport/releases",
+                    v.protocol
+                ));
+            }
+        }
         let spec = custom_section(&wasm, "contractspecv0")
             .ok_or_else(|| format!("{label}: not a Soroban contract, or its interface was stripped"))?;
         let mut contract = Self {
@@ -105,6 +117,39 @@ impl Contract {
         self.functions.iter().find(|f| f.name == name)
     }
 
+    /// Whether callers can use this function of the contract in the same way in
+    /// the other version. They do not see the names of the inputs and types.
+    pub fn same_interface(&self, f: &Function, other: &Self) -> bool {
+        let same = |a: &Type, b: &Type| self.same_type(a, other, b);
+        let output = |f: &Function| f.outputs.first().map_or(Type::Void, returned);
+        other.function(&f.name).is_some_and(|o| {
+            f.inputs.len() == o.inputs.len()
+                && f.inputs.iter().zip(&o.inputs).all(|(a, b)| same(&a.1, &b.1))
+                && same(&output(f), &output(o))
+        })
+    }
+
+    fn same_type(&self, a: &Type, other: &Self, b: &Type) -> bool {
+        let same = |a: &Type, b: &Type| self.same_type(a, other, b);
+        match (a, b) {
+            (Type::Option(a), Type::Option(b)) => same(&a.value_type, &b.value_type),
+            (Type::Vec(a), Type::Vec(b)) => same(&a.element_type, &b.element_type),
+            (Type::Map(a), Type::Map(b)) => same(&a.key_type, &b.key_type) && same(&a.value_type, &b.value_type),
+            (Type::Tuple(a), Type::Tuple(b)) => {
+                a.value_types.len() == b.value_types.len()
+                    && a.value_types.iter().zip(b.value_types.iter()).all(|(a, b)| same(a, b))
+            }
+            (Type::Udt(x), Type::Udt(y)) => {
+                // What is in a type is compared while running, so one name is enough.
+                x == y || {
+                    let find = |c: &Self, t: &Type| c.types.get(&type_name(t)).map(|t| (t.discriminant(), members(t)));
+                    find(self, a).is_some_and(|t| Some(t) == find(other, b))
+                }
+            }
+            _ => a == b,
+        }
+    }
+
     /// Whether it can call other contracts: it imports `call` or `try_call` of
     /// the host, named `_` and `0` in module `d`.
     pub fn calls_others(&self) -> bool {
@@ -124,6 +169,16 @@ impl Contract {
             None if number.is_some() => format!("{reason} (not from this contract, so from one it calls)"),
             None => reason.into(),
         }
+    }
+}
+
+/// What a caller gets back. An error is a number, whatever its type is called, and
+/// the empty value is written in two ways, depending on the version of the SDK.
+fn returned(t: &Type) -> Type {
+    match t {
+        Type::Result(r) => returned(&r.ok_type),
+        Type::Tuple(t) if t.value_types.is_empty() => Type::Void,
+        t => t.clone(),
     }
 }
 

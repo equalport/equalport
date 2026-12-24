@@ -17,7 +17,7 @@ pub const FIRST_LEDGER: u32 = 1_000;
 /// The memory limit is wider than there, because only runaway loops matter here.
 const INSTRUCTIONS: u64 = 400_000_000;
 const MEMORY: u64 = 400_000_000;
-const TOO_MUCH: &str = "more work than the network allows";
+pub const TOO_MUCH: &str = "more work than the network allows";
 
 pub struct Chain {
     start: u64,
@@ -75,6 +75,14 @@ impl Chain {
     pub fn wait_until(&self, time: u64) {
         let now = self.env.ledger().timestamp() + LEDGER_SECONDS;
         self.advance(time.saturating_sub(now));
+    }
+
+    /// Puts a contract on the network, and runs its constructor.
+    pub fn deploy(&self, wasm: &[u8], args: Vec<Val>) -> Result<Address, Failure> {
+        self.env.cost_estimate().budget().reset_limits(INSTRUCTIONS, MEMORY);
+        let id = catch_unwind(AssertUnwindSafe(|| self.env.register(wasm, args)));
+        self.env.cost_estimate().budget().reset_unlimited();
+        id.map_err(|_| Failure::Host(self.reason()))
     }
 
     pub fn call(&self, contract: &Address, function: &str, args: Vec<Val>) -> Result<Receipt, Failure> {

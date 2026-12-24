@@ -5,19 +5,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 
+use sha2::{Digest, Sha256};
 use soroban_sdk::{
     testutils::{
         storage::{Instance as _, Persistent as _},
         AuthorizedFunction, AuthorizedInvocation,
     },
     token::StellarAssetClient,
-    xdr::{ScAddress, ScVal},
-    Address, ContractExecutable, TryFromVal, TryIntoVal, Val, Vec as HostVec,
+    xdr::{ScAddress, ScBytes, ScSpecTypeDef as Type, ScVal},
+    Address, BytesN, ContractExecutable, TryFromVal, TryIntoVal, Val, Vec as HostVec,
 };
 
-use crate::chain::{Chain, Failure, Receipt};
+use crate::chain::{Chain, Failure, Receipt, TOO_MUCH};
 use crate::contract::{Contract, Function};
 use crate::engine::{function_of, News, Outcome, Side, Spec, State};
+use crate::report::Finding;
 use crate::rng::Rng;
 use crate::values::{names_a_token, number, numbers, shape, show, symbols, times, Names, Pool, START};
 
@@ -31,10 +33,18 @@ const STARTS: usize = 24;
 const STARTS_USED: usize = 3;
 /// Reads after every step, for all functions together.
 const READS: usize = 400;
+/// Calls to a function that replaces the code.
+const REPLACING: u64 = 30;
 
 /// Functions that replace the code. Random arguments make no sense for them.
 pub fn replaces_code(f: &Function) -> bool {
     f.name.starts_with("upgrade") || f.name.starts_with("update_contract") || f.inputs.iter().any(|i| i.0.contains("wasm"))
+}
+
+/// How titles name a function. `upgrade: different cap` is about what the upgrade
+/// itself changed, and `upgrade(): removed` about a function with that name.
+fn titled(f: &Function) -> String {
+    if replaces_code(f) { format!("{}()", f.name) } else { f.name.clone() }
 }
 
 #[derive(Clone)]
@@ -128,8 +138,7 @@ impl World {
             }
         }
         let args: HostVec<Val> = host_args(&chain, &start.constructor);
-        let id = catch_unwind(AssertUnwindSafe(|| env.register(old.wasm.as_slice(), args)))
-            .map_err(|_| "the constructor refused these arguments".to_string())?;
+        let id = chain.deploy(&old.wasm, args).map_err(|e| format!("the constructor was refused: {}", reason(&e)))?;
         let world = Self { chain, id, tokens };
         if let Some(first) = &start.first {
             world.call(first).map_err(|e| format!("{} was refused: {}", first.text, reason(&e)))?;
@@ -230,12 +239,11 @@ fn find_start(
     }
     // The first ones that are accepted compete: a token with a cap of zero
     // starts too, but nothing can be done with it.
-    let (mut last, mut accepted) = (String::new(), vec![]);
+    let (mut last, mut accepted, mut too_much) = (String::new(), vec![], 0);
     for attempt in 0..300 {
         let mut rng = Rng::new(attempt);
         let (mut args, mut people) = (vec![], 0);
         for (name, t) in &f.inputs {
-            use soroban_sdk::xdr::ScSpecTypeDef as Type;
             args.push(match given.get(name) {
                 Some(json) => pool.read_json(t, json, names)?,
                 // First a different person for every role, then anything.
@@ -253,9 +261,14 @@ fn find_start(
         };
         match World::new(old, &start, with_tokens) {
             Ok(world) => accepted.push((liveliness(old, world), start)),
-            Err(why) => last = format!("{} ({why})", made.text),
+            Err(why) => {
+                too_much += usize::from(why.ends_with(TOO_MUCH));
+                last = format!("{} ({why})", made.text);
+            }
         }
-        if accepted.len() == STARTS || f.inputs.iter().all(|i| given.get(&i.0).is_some()) {
+        // Reaching the limit of the network takes long, so do not go on with that.
+        let hopeless = too_much == 5 && accepted.is_empty();
+        if hopeless || accepted.len() == STARTS || f.inputs.iter().all(|i| given.get(&i.0).is_some()) {
             break;
         }
     }
@@ -359,7 +372,7 @@ impl Plan {
         let keep = |f: &&Function| {
             f.name != "__constructor"
                 && !replaces_code(f)
-                && self.new.function(&f.name).is_some_and(|n| n.same_interface(f))
+                && self.old.same_interface(f, &self.new)
         };
         self.old.functions.iter().filter(keep).cloned().collect()
     }
@@ -453,6 +466,81 @@ impl Plan {
         News::Expected
     }
 
+    /// Calls the functions that replace the code on both sides, right after the
+    /// upgrade, with code that exists. In a history they would replace the
+    /// versions that are compared. Returns which ones were accepted by both, and
+    /// the differences.
+    pub fn check_replacing(self: &Arc<Self>) -> (BTreeSet<String>, Vec<Finding>) {
+        let (mut accepted, mut findings) = (BTreeSet::new(), vec![]);
+        let pool = pool(&self.old, &self.names, &self.symbols);
+        let hash = ScVal::Bytes(ScBytes(Sha256::digest(&self.new.wasm).to_vec().try_into().expect("32 bytes")));
+        let is_hash = |t: &Type| matches!(t, Type::BytesN(b) if b.n == 32);
+        for f in &self.old.functions {
+            if !replaces_code(f) || !self.old.same_interface(f, &self.new) || !f.inputs.iter().any(|i| is_hash(&i.1)) {
+                continue;
+            }
+            let mut seen = BTreeSet::new();
+            for seed in 0..REPLACING {
+                let Ok(mut call) = random_call(&pool, &mut Rng::new(seed), f, &self.names) else { break };
+                for (arg, (_, t)) in call.args.iter_mut().zip(&f.inputs) {
+                    if is_hash(t) {
+                        *arg = hash.clone();
+                    }
+                }
+                let call = self::call(&f.name, call.args, &self.names);
+                let i = seed as usize % self.starts.len();
+                let mut ops = vec![Op::Start(i, self.start_text(i)), Op::Upgrade, Op::Call(call)];
+                if i == 0 {
+                    ops.remove(0);
+                }
+                let mut sides = [self.side(false), self.side(true)];
+                let mut steps = vec![];
+                for op in &ops {
+                    let outcomes = sides.each_mut().map(|side| {
+                        side.upload();
+                        side.apply(op)
+                    });
+                    steps.push(Step { op: format!("{op:?}"), outcomes });
+                }
+                let [old, new] = &steps.last().expect("a call").outcomes;
+                let what = match (old, new) {
+                    (Outcome::Ok(a), Outcome::Ok(b)) => {
+                        accepted.insert(f.name.clone());
+                        if a == b {
+                            continue;
+                        }
+                        format!("different {}", accepted_difference(a, b))
+                    }
+                    (Outcome::Rejected(_), Outcome::Rejected(_)) => continue,
+                    _ => format!("old {}, new {}", old.label(), new.label()),
+                };
+                let what = format!("{}: {what}", titled(f));
+                if self.news(&what) == News::New && seen.insert(what.clone()) {
+                    findings.push(Finding { what, seed: None, steps, reads: vec![] });
+                }
+            }
+        }
+        (accepted, findings)
+    }
+
+    /// Functions that callers can no longer use as before.
+    pub fn check_interface(&self) -> Vec<Finding> {
+        let mut findings = vec![];
+        for f in self.old.functions.iter().filter(|f| f.name != "__constructor") {
+            let (what, new) = match self.new.function(&f.name) {
+                None => ("removed", "no longer there".into()),
+                Some(n) if !self.old.same_interface(f, &self.new) => ("another interface", n.signature()),
+                Some(_) => continue,
+            };
+            let what = format!("{}: {what}", titled(f));
+            if self.news(&what) == News::New {
+                let reads = vec![[f.name.clone(), f.signature(), new]];
+                findings.push(Finding { what, seed: None, steps: vec![], reads });
+            }
+        }
+        findings
+    }
+
     pub fn side(self: &Arc<Self>, new: bool) -> Running {
         let world = World::new(&self.old, &self.starts[0], self.with_tokens).expect("it started before");
         Running { plan: self.clone(), world, new, upgraded: false }
@@ -474,15 +562,20 @@ pub struct Running {
 }
 
 impl Running {
+    /// Puts the code of the new version on the network.
+    fn upload(&self) -> BytesN<32> {
+        let env = &self.world.chain.env;
+        env.cost_estimate().budget().reset_unlimited();
+        env.deployer().upload_contract_wasm(soroban_sdk::Bytes::from_slice(env, &self.plan.new.wasm))
+    }
+
     fn upgrade(&mut self) -> Outcome {
         self.upgraded = true;
         if !self.new {
             return Outcome::Ok(vec![]);
         }
+        let hash = self.upload();
         let env = &self.world.chain.env;
-        env.cost_estimate().budget().reset_unlimited();
-        let wasm = soroban_sdk::Bytes::from_slice(env, &self.plan.new.wasm);
-        let hash = env.deployer().upload_contract_wasm(wasm);
         env.as_contract(&self.world.id, || env.deployer().update_current_contract(ContractExecutable::Wasm(hash)));
         for call in &self.plan.after {
             if let Err(e) = self.world.call(call) {
@@ -616,6 +709,19 @@ impl Side<Op> for Running {
     }
 }
 
+/// Which parts of a receipt differ.
+fn accepted_difference(old: &[String], new: &[String]) -> String {
+    let differs = |i: usize| old.get(i) != new.get(i);
+    let events = old.get(3..) != new.get(3..);
+    let parts = [
+        (differs(0), "signatures"),
+        (differs(1), "return value"),
+        (events, "events"),
+        (differs(2) && !differs(1) && !events, "types"),
+    ];
+    parts.iter().filter(|p| p.0).map(|p| p.1).collect::<Vec<_>>().join(", ")
+}
+
 /// The plan as the engine sees it.
 pub struct Compare(pub Arc<Plan>);
 
@@ -719,15 +825,7 @@ impl Spec for Compare {
     }
 
     fn accepted_difference(&self, old: &[String], new: &[String]) -> String {
-        let differs = |i: usize| old.get(i) != new.get(i);
-        let events = old.get(3..) != new.get(3..);
-        let parts = [
-            (differs(0), "signatures"),
-            (differs(1), "return value"),
-            (events, "events"),
-            (differs(2) && !differs(1) && !events, "types"),
-        ];
-        parts.iter().filter(|p| p.0).map(|p| p.1).collect::<Vec<_>>().join(", ")
+        accepted_difference(old, new)
     }
 
     fn news(&self, signature: &str) -> News {
