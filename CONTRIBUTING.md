@@ -41,4 +41,4 @@ to the `release` branch. GitHub then builds the downloads and makes a draft rele
 at it and publish it, which also creates the tag. The Action workflow then runs the action
 with these downloads. Bring `main` up to date last, so that it never names a missing release.
 
-Wrote your change with AI? Fine. Say so, and only send what you have run yourself.
+You may use AI for your change. Say so, and only send what you have run yourself.

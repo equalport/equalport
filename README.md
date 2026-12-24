@@ -2,16 +2,16 @@
 
 **See what an upgrade changes in your Soroban contract, before you upgrade.**
 
-Give equalport the old and the new version of your Stellar smart contract. It shows you a
-short sequence of calls where they behave differently. Free, open source, and it runs on
-your own computer.
+Give equalport the old and the new version of your Stellar smart contract. If they behave
+differently, it shows you a short list of calls where that happens. It is free and open
+source, and it runs on your own computer.
 
 [Download](#install) · [Use it on your contract](#start) · [GitHub Action](#on-every-pull-request) · [Real mistakes it found](#does-it-find-real-mistakes) · [What it does not do](#what-it-does-not-do)
 
 ![Two copies of a contract get the same calls. Carol deposits 17, and one copy is upgraded. When she looks up her balance, the old version answers 17 and the new version crashes.](docs/example.png)
 
-That is the built-in demo, a small contract with a mistake we planted. This is what it prints
-first. `equalport demo fixed` shows the same upgrade without the mistake.
+That is the built-in demo, a small contract with a planted mistake. Below is the first thing
+it prints. `equalport demo fixed` runs the same upgrade without the mistake.
 
 ```console
 $ equalport demo
@@ -25,14 +25,12 @@ $ equalport demo
        new: refused: a crash
 ```
 
-Unit tests usually start with an empty contract, so they do not notice that the new
-version can no longer read what the old one stored. That is the mistake this tool looks
-for first.
+Unit tests usually start with an empty contract. They pass, and then the new version turns
+out to be unable to read what the old one stored. equalport was built to catch that.
 
 ## Install
 
-There is nothing to build and you do not need Rust. These lines download it and run the
-demo.
+You do not need Rust for this. These lines download equalport and run the demo.
 
 **Linux or Mac**
 
@@ -62,9 +60,11 @@ Or pick the file yourself:
 
 On Linux it needs glibc 2.35, so Ubuntu 22.04, Debian 12 or newer. The programs are not
 signed by Apple or Microsoft, so your computer may refuse to start a file that you downloaded
-with a browser. The lines above usually avoid that. GitHub built them from this code with [this workflow](.github/workflows/release.yml) and
-signed that. With the [GitHub CLI](https://cli.github.com) you can check it:
-`gh attestation verify FILE --repo equalport/equalport`.
+with a browser. The lines above usually avoid that.
+
+GitHub builds the downloads from this code with [this workflow](.github/workflows/release.yml)
+and signs a statement about it. You can check a file with the
+[GitHub CLI](https://cli.github.com): `gh attestation verify FILE --repo equalport/equalport`.
 
 Or build it yourself with [Rust](https://rustup.rs) 1.91 or newer, which takes a few minutes:
 
@@ -76,9 +76,9 @@ The examples below assume that `equalport` is on your `PATH`.
 
 ## Start
 
-There is nothing to configure and there are no scenarios to write. It reads the functions
-and types from the contract itself, fills it with random history on the old version,
-upgrades one of two copies in place, and goes on with the same calls on both.
+You do not write any scenarios. equalport reads the functions and types from the contract
+and makes random calls on the old version, so that there is something stored. Then it
+upgrades one of two copies in place and makes the same calls on both.
 
 Build the version that is live now, keep the file, and build the new version:
 
@@ -150,7 +150,7 @@ jobs:
 ```
 
 The report appears in the summary of the run, and the check fails when there is a
-difference. Did you mean it? Add its title to a file in your repository and pass
+difference. If you meant that difference, add its title to a file in your repository and pass
 `expect: new/upgrade.txt`. If your main branch is ahead of what is live, compare with the
 tag of the live version instead: `ref: v1.0.0`. The other inputs are in
 [action.yml](action.yml). Keep `on: pull_request`: with `pull_request_target`, a stranger's
@@ -161,9 +161,9 @@ Somewhere else, `equalport old.wasm new.wasm --markdown report.md` writes the sa
 
 ## Does it find real mistakes?
 
-We ran it on the unchanged example contracts of
+The first test was on the unchanged example contracts of
 [OpenZeppelin Stellar Contracts](https://github.com/OpenZeppelin/stellar-contracts),
-without telling it where to look. Both mistakes below were already known, and
+without telling it where to look. It found two mistakes. Both were already known, and
 OpenZeppelin has written migrations for them.
 
 | Upgrade | What it reported | Known as |
@@ -174,19 +174,20 @@ OpenZeppelin has written migrations for them.
 - 15 example contracts of v0.7.3 compared with themselves: no false alarm. One of them,
   `merkle-voting`, could not be compared, because random calls never have a valid
   proof.
-- A blind trial: another AI session wrote six contracts, such as an auction and a loan,
-  with 6 good and 12 bad upgrades, without seeing how equalport works. It found 9 of
-  the 11 mistakes that turned out to be real, and raised no false alarm. It could not
-  compare one contract without `--init`. We then improved it on the two it missed.
+- A blind trial: an AI model that had not seen how equalport works wrote six contracts,
+  such as an auction and a loan, with 6 good and 12 bad upgrades. Of those 12 mistakes, 11
+  turned out to be real. equalport found 9 of them and raised no false alarm. One contract
+  could not be compared without `--init`. The two misses led to fixes, so the 9 of 11 is
+  from before those.
 - 34 upgrades that really happened on the main network in one week of December 2026: it
-  could compare 33, and in those 808 of the 1098 functions. We did not ask the teams
+  could compare 33, and in those 808 of the 1098 functions. The teams were not asked
   whether they meant what it reported.
 - 28 mistakes planted in a small token: 27 found. The one it missed is that balances are
-  no longer kept alive. 4 rewrites that change nothing: no alarm. We chose these
-  ourselves.
+  no longer kept alive. 4 rewrites that change nothing: no alarm. These mistakes were
+  picked for this project, so they say less than the other tests.
 
-`tools/openzeppelin.sh` and `tools/mutants.py` repeat the first two and the last. The
-trial was one run on contracts written by an AI, so do not read it as a rate for yours.
+You can repeat the first two and the last with `tools/openzeppelin.sh` and `tools/mutants.py`.
+The blind trial was a single run, so do not read it as a rate for your contracts.
 
 A run takes between a second and a minute on a machine with 4 cores, and up to three minutes
 for a very large contract.
@@ -195,7 +196,7 @@ for a very large contract.
 
 No difference found is **not** proof that an upgrade is safe. This is not an audit.
 
-- It uses made-up histories on a network in memory. It does not read the data of
+- It makes up its own history on a network in memory. It does not read the data of
   your deployed contract.
 - It does not know other contracts that yours depends on, such as a price feed or a
   pool. It only brings two ordinary tokens.
@@ -218,8 +219,8 @@ No difference found is **not** proof that an upgrade is safe. This is not an aud
 
 ## Other tools
 
-Use them next to this one. What they do is described as their own pages do on
-24 December 2026.
+These work in another way, so you may want more than one. The descriptions follow their own
+pages on 24 December 2026.
 
 | Tool | Use it to |
 | --- | --- |
@@ -229,16 +230,16 @@ Use them next to this one. What they do is described as their own pages do on
 | [Scout](https://github.com/CoinFabrik/scout-audit) | scan the source for known mistakes |
 | [Differential tests](https://developers.stellar.org/docs/build/guides/testing/differential-tests) | write such a comparison yourself, with the Stellar guide |
 
-## Made with AI
+## Status
 
-equalport is a project of one person. Claude, an AI model, wrote the code and this text. No independent developer has reviewed it yet. That is why the tests, the
-planted mistakes and the scripts are in this repository. Please check them, and tell us
-what is wrong.
+equalport is an early version and a project of one person. The code is written with AI and
+tested as described above. It has not had an independent review or audit. The tests, the
+planted mistakes and the scripts are all in this repository, so you can check them.
 
 ## Contributing
 
-A contract on which it reports nonsense, or misses something, helps the most. See
-[CONTRIBUTING.md](CONTRIBUTING.md).
+Did it report nonsense on your contract, or miss something? That helps the most, please open
+an issue. [CONTRIBUTING.md](CONTRIBUTING.md) says what to send.
 
 Apache-2.0. This is independent software, not affiliated with, sponsored or endorsed by the
 Stellar Development Foundation. "Stellar" is a trademark of the Stellar Development

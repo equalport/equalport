@@ -1,7 +1,7 @@
 Shows what an upgrade changes in the behaviour of your Soroban contract, before you upgrade.
 
-**If you used 0.1.0, compare again.** It could say "no unexpected difference" when it had left
-out the functions that mattered. What changed:
+If you used 0.1.0, please compare again. It could say "no unexpected difference" when it had
+skipped the functions that mattered. What changed:
 
 - Functions that return `Result<(), E>` are compared again when the old version was built with
   soroban-sdk 23 or older and the new one with a later one. 0.1.0 left them out.
@@ -22,5 +22,5 @@ out the functions that mattered. What changed:
 
 Unpack it and run `equalport demo`. The [README](https://github.com/equalport/equalport#install) has the commands.
 
-This is an early version, written by an AI and not yet reviewed by an independent developer.
-No difference found is not proof that an upgrade is safe.
+This is an early version. The code is written with AI and has not had an independent review or
+audit. No difference found is not proof that an upgrade is safe.
