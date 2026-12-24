@@ -53,11 +53,11 @@ fn is_hash(t: &Type) -> bool {
     matches!(t, Type::BytesN(b) if b.n == 32)
 }
 
-/// Whether a function with this name is the first call of a contract without a
-/// constructor.
+/// Whether a function with this name is the first call of a contract.
 fn starts(name: &str) -> bool {
-    FIRST.contains(&name)
+    name == "__constructor" || FIRST.contains(&name)
 }
+/// How contracts without a constructor call it.
 const FIRST: [&str; 3] = ["initialize", "init", "__init"];
 
 /// How titles name a function. `upgrade: different cap` is about what the upgrade
@@ -953,4 +953,24 @@ pub fn trace(plan: &Arc<Plan>, ops: &[Op]) -> (Vec<Step>, Vec<[String; 3]>) {
     let mut reads = differ(&mut sides);
     reads.retain(|r| !before.contains(function_of(&r[0])));
     (steps, reads)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::xdr::ScSpecTypeBytesN;
+
+    #[test]
+    fn only_some_functions_replace_the_code() {
+        let hash = || Type::BytesN(ScSpecTypeBytesN { n: 32 });
+        let replaces = |name: &str, input: &str, t| {
+            replaces_code(&Function { name: name.into(), inputs: vec![(input.into(), t)], outputs: vec![] })
+        };
+        assert!(replaces("upgrade", "to", Type::Address));
+        assert!(replaces("upgrade_contract", "hash", hash()));
+        assert!(replaces("deploy", "wasm_hash", hash()));
+        assert!(!replaces("upgrade_delay", "seconds", Type::U64));
+        assert!(!replaces("__constructor", "wasm_hash", hash()));
+        assert!(!replaces("initialize", "wasm_hash", hash()));
+    }
 }

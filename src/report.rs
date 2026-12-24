@@ -189,7 +189,7 @@ impl Report {
         let code: Vec<_> = self.replacing_code().into_iter().filter(|f| !self.did_compare(f)).collect();
         if !code.is_empty() {
             let code = code.join(", ");
-            out.push(format!("Not compared, because it replaces the code: {code}. Check yourself who may call it."));
+            out.push(format!("Not compared, because it takes the hash of other code: {code}. Check yourself who may call it."));
         }
         let migrate = self.plan.new.functions.iter().map(|f| f.name.as_str());
         let migrate = migrate.filter(|n| n.starts_with("migrate") && self.plan.old.function(n).is_none());
