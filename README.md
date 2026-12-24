@@ -62,14 +62,14 @@ Or pick the file yourself:
 
 On Linux it needs glibc 2.35, so Ubuntu 22.04, Debian 12 or newer. The programs are not
 signed by Apple or Microsoft, so your computer may refuse to start a file that you downloaded
-with a browser. The lines above usually avoid that. `SHA256SUMS` on the
-[release page](https://github.com/equalport/equalport/releases) has their checksums, and
-GitHub built them from this code with [this workflow](.github/workflows/release.yml).
+with a browser. The lines above usually avoid that. GitHub built them from this code with [this workflow](.github/workflows/release.yml) and
+signed that. With the [GitHub CLI](https://cli.github.com) you can check it:
+`gh attestation verify FILE --repo equalport/equalport`.
 
 Or build it yourself with [Rust](https://rustup.rs) 1.91 or newer, which takes a few minutes:
 
 ```sh
-cargo install --git https://github.com/equalport/equalport
+cargo install --locked --git https://github.com/equalport/equalport --tag v0.1.1
 ```
 
 The examples below assume that `equalport` is on your `PATH`.
@@ -102,8 +102,10 @@ For the main network the Stellar CLI wants an RPC address of your own first:
 | Exit code | Meaning |
 | --- | --- |
 | 0 | no unexpected difference found |
-| 1 | differences found |
+| 1 | differences found, or a function was removed or got another interface |
 | 2 | it could not compare, because after the upgrade no call was accepted by both versions, or a file can not be read |
+
+The first line also says how many functions were compared. Read that before you trust a 0.
 
 ### When it needs help
 
@@ -133,15 +135,15 @@ jobs:
   equalport:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: { path: new }
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: { path: old, ref: "${{ github.base_ref }}" }
       - run: (cd new && rustup target add wasm32v1-none)
-      - uses: stellar/stellar-cli@v30.1.0
+      - uses: stellar/stellar-cli@91ab0ef30cfe5c01264433970f496d54fac70b7a # v30.1.0
       - run: (cd old && stellar contract build --out-dir ../old-wasm)
       - run: (cd new && stellar contract build --out-dir ../new-wasm)
-      - uses: equalport/equalport@v0.1.0
+      - uses: equalport/equalport@v0.1.1
         with:
           old: old-wasm/my_contract.wasm
           new: new-wasm/my_contract.wasm
@@ -151,7 +153,8 @@ The report appears in the summary of the run, and the check fails when there is 
 difference. Did you mean it? Add its title to a file in your repository and pass
 `expect: new/upgrade.txt`. If your main branch is ahead of what is live, compare with the
 tag of the live version instead: `ref: v1.0.0`. The other inputs are in
-[action.yml](action.yml).
+[action.yml](action.yml). Keep `on: pull_request`: with `pull_request_target`, a stranger's
+code would run with the rights of your repository.
 
 Somewhere else, `equalport old.wasm new.wasm --markdown report.md` writes the same report.
 `--json` is for programs.
@@ -201,15 +204,22 @@ No difference found is **not** proof that an upgrade is safe. This is not an aud
 - It tries times and amounts exactly on, just before and just after the ones it sees in
   arguments and in what the contract shows. Boundaries that are nowhere to be seen are
   found only by luck.
-- Functions that were added, removed or got another interface are listed, not run.
+- A function that was removed or got another interface is reported, but not run. Added ones
+  are only listed.
+- Functions that replace the code, such as `upgrade`, are only called right after the upgrade,
+  to compare who has to sign. When that does not work, a warning says so.
+- Where your contract expects another contract, such as a price feed, it may get the address
+  of a person. A difference that follows from that can not happen in practice.
+- It knows protocol 30 of the network and older.
 
 ## Other tools
 
 Use them next to this one. What they do is described as their own pages do on
-22 December 2026.
+24 December 2026.
 
 | Tool | Use it to |
 | --- | --- |
+| [Prova](https://github.com/Caneryy/prova) | try an upgrade on the data and the recent calls of a contract that is live, also in a browser, and see which other contracts it breaks |
 | [soroban-rehearse](https://github.com/keldxd/soroban-rehearse) | replay real calls from the network on the old and new version |
 | [soroban-upgrade-safeguard](https://github.com/ShippedLabs/soroban-upgrade-safeguard) | compare interfaces and storage types without running the contract |
 | [Scout](https://github.com/CoinFabrik/scout-audit) | scan the source for known mistakes |
@@ -217,8 +227,7 @@ Use them next to this one. What they do is described as their own pages do on
 
 ## Made with AI
 
-The code and this text were written by Claude, an AI model, on behalf of the people
-behind equalport. No independent developer has reviewed it yet. That is why the tests, the
+equalport is a project of one person. Claude, an AI model, wrote the code and this text. No independent developer has reviewed it yet. That is why the tests, the
 planted mistakes and the scripts are in this repository. Please check them, and tell us
 what is wrong.
 
@@ -227,5 +236,6 @@ what is wrong.
 A contract on which it reports nonsense, or misses something, helps the most. See
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Apache-2.0. Not affiliated with the Stellar Development Foundation or OpenZeppelin.
-Stellar and Soroban are names of the Stellar Development Foundation.
+Apache-2.0. This is independent software, not affiliated with, sponsored or endorsed by the
+Stellar Development Foundation. "Stellar" is a trademark of the Stellar Development
+Foundation. All rights reserved. It is not affiliated with OpenZeppelin either.

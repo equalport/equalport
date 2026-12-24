@@ -1,6 +1,6 @@
 [package]
 name = "equalport"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.91"
 description = "Shows what an upgrade changes in the behaviour of a Soroban smart contract"
@@ -29,4 +29,4 @@ overflow-checks = false
 
 # Contracts are built on their own.
 [workspace]
-exclude = ["demo", "tests/token"]
+exclude = ["demo", "tests/bank", "tests/token"]

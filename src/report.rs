@@ -12,7 +12,8 @@ use crate::upgrade::{replaces_code, Plan, Step};
 
 pub struct Finding {
     pub what: String,
-    pub seed: u64,
+    /// None when no history was needed to find it.
+    pub seed: Option<u64>,
     pub steps: Vec<Step>,
     /// (read, old, new)
     pub reads: Vec<[String; 3]>,
@@ -33,6 +34,8 @@ fn severity(what: &str) -> usize {
         Some(("upgrade", _)) => 0,
         _ if what.contains(": old ") && !what.contains(": old ok") && !what.contains(", new ok") => 9,
         _ if what.ends_with("different events") => 8,
+        // Who may replace the code decides about everything else.
+        Some((function, _)) if function.ends_with("()") => 0,
         _ => 1 + order.iter().position(|o| what.contains(o)).unwrap_or(order.len()),
     }
 }
@@ -98,7 +101,8 @@ pub struct Report {
     /// Histories that ended early at a difference that was known.
     ended: u64,
     interface: Vec<String>,
-    skipped: Vec<String>,
+    /// Functions that replace the code, and were accepted by both.
+    replacing: BTreeSet<String>,
     tries: Tries,
 }
 
@@ -106,7 +110,13 @@ const LIMITS: &str = "No difference found is not proof that the upgrade is safe.
 histories, on a made-up network, showed none.";
 
 impl Report {
-    pub fn new(plan: Plan, coverage: Coverage, findings: Vec<Finding>, tries: Tries) -> Self {
+    pub fn new(
+        plan: Plan,
+        coverage: Coverage,
+        replacing: BTreeSet<String>,
+        findings: Vec<Finding>,
+        tries: Tries,
+    ) -> Self {
         let cost = plan.cost.lock().expect("no panic while counting").clone();
         let mut tried = BTreeMap::new();
         for f in &plan.changes {
@@ -123,11 +133,11 @@ impl Report {
                 },
             );
         }
-        let (interface, skipped) = (interface(&plan.old, &plan.new), skipped(&plan));
+        let interface = interface(&plan.old, &plan.new);
         let ended = coverage.iter().filter(|((kind, _), _)| kind == ENDED).map(|(_, n)| n).sum();
         let findings = group(findings, &plan.upgrade_reads);
         let met = plan.met.lock().expect("no panic while comparing").clone();
-        Self { plan, findings, met, tried, ended, interface, skipped, tries }
+        Self { plan, findings, met, tried, ended, interface, replacing, tries }
     }
 
     /// Too little worked to say anything: nothing could be read, and no call
@@ -146,12 +156,13 @@ impl Report {
     }
 
     fn headline(&self) -> String {
+        let (compared, all) = self.compared();
+        let coverage = format!("{compared} of {all} functions compared");
         match self.findings.len() {
             0 if self.inconclusive() => {
                 "Could not compare: after the upgrade, no call was accepted by both versions".into()
             }
             0 => {
-                let (compared, all) = self.compared();
                 let left: Vec<_> = self.never_accepted().into_iter().chain(self.never_after()).collect();
                 let left = match left.len() {
                     1..=6 => format!(", without {}", left.join(", ")),
@@ -159,18 +170,52 @@ impl Report {
                 };
                 format!("No unexpected difference found in {compared} of {all} functions{left}")
             }
-            1 => "1 difference found".into(),
-            n => format!("{n} differences found"),
+            1 => format!("1 difference found, {coverage}"),
+            n => format!("{n} differences found, {coverage}"),
         }
     }
 
+    /// What the reader should know before trusting the result.
+    fn warnings(&self) -> Vec<String> {
+        let mut out = vec![];
+        let (compared, all) = self.compared();
+        if 2 * compared < all && !self.inconclusive() {
+            let few = if compared == 0 { "None".into() } else { format!("Only {compared}") };
+            out.push(format!("{few} of the {all} functions were compared. This says little about the others."));
+        }
+        let code: Vec<_> = self.replacing_code().into_iter().filter(|f| !self.replacing.contains(*f)).collect();
+        if !code.is_empty() {
+            let code = code.join(", ");
+            out.push(format!("Not compared, because it replaces the code: {code}. Check yourself who may call it."));
+        }
+        let migrate = self.plan.new.functions.iter().map(|f| f.name.as_str());
+        let migrate = migrate.filter(|n| n.starts_with("migrate") && self.plan.old.function(n).is_none());
+        if let (Some(name), true) = (migrate.last(), self.plan.after.is_empty()) {
+            out.push(format!("The new version adds {name}. If you call it after the upgrade, say so with --after."));
+        }
+        out
+    }
+
+    /// Functions of both versions that replace the code.
+    fn replacing_code(&self) -> Vec<&str> {
+        let old = self.plan.old.functions.iter();
+        old.filter(|f| replaces_code(f) && self.plan.new.function(&f.name).is_some()).map(|f| f.name.as_str()).collect()
+    }
+
     /// Functions of the old version that did something on both sides after the
-    /// upgrade, and all of them.
+    /// upgrade or behaved differently there, and all of them.
     fn compared(&self) -> (usize, usize) {
-        let calls = self.tried.values().filter(|t| t.after > 0).count();
-        let all = self.plan.old.functions.iter();
-        let all = all.filter(|f| f.name != "__constructor" && !self.only_starts(&f.name));
-        (calls + self.reads().len(), all.count())
+        let reads = self.reads();
+        let titles = || self.findings.iter().map(|f| &f.main.what).chain(&self.met).filter(|t| ran(t));
+        let compared = |name: &str| {
+            reads.contains(&name)
+                || self.replacing.contains(name)
+                || self.tried.get(name).is_some_and(|t| t.after > 0)
+                || titles().any(|t| t.split(": ").next().is_some_and(|n| n != "upgrade" && n.trim_end_matches("()") == name))
+        };
+        let all = self.plan.old.functions.iter().map(|f| f.name.as_str());
+        let all: Vec<_> = all.filter(|n| *n != "__constructor" && !self.only_starts(n)).collect();
+        (all.iter().filter(|n| compared(n)).count(), all.len())
     }
 
     /// An `initialize` that is refused a second time, as it should be.
@@ -232,12 +277,15 @@ impl Report {
             if shown.contains(&function) || shown.len() == 4 {
                 continue;
             }
-            if shown.is_empty() {
+            if shown.is_empty() && !f.steps.is_empty() {
                 let _ = writeln!(out, "  Then:");
             }
             shown.push(function);
+            if !f.steps.is_empty() {
+                let _ = writeln!(out, "     {read}");
+            }
             let (old, new) = (self.value(old, false), self.value(new, true));
-            let _ = writeln!(out, "     {read}\n       old: {old}\n       new: {new}");
+            let _ = writeln!(out, "       old: {old}\n       new: {new}");
         }
         out
     }
@@ -282,8 +330,12 @@ impl Report {
         let _ = writeln!(out, "old  {}  sha256 {}", self.plan.old.label, &self.plan.old.sha256()[..12]);
         let _ = writeln!(out, "new  {}  sha256 {}\n", self.plan.new.label, &self.plan.new.sha256()[..12]);
         let _ = writeln!(out, "{}\n", bold(&self.headline()));
+        for warning in self.warnings() {
+            let _ = writeln!(out, "Warning: {warning}\n");
+        }
         for (i, f) in self.findings.iter().enumerate() {
-            let _ = writeln!(out, "{}  (seed {})", bold(&format!("{}) {}", i + 1, f.title)), f.main.seed);
+            let seed = f.main.seed.map_or(String::new(), |s| format!("  (seed {s})"));
+            let _ = writeln!(out, "{}{seed}", bold(&format!("{}) {}", i + 1, f.title)));
             let _ = write!(out, "{}", self.story(&f.main));
             for also in &f.also {
                 let _ = writeln!(out, "  also: {also}");
@@ -346,6 +398,10 @@ impl Report {
         if !self.plan.reads.is_empty() {
             tried.push(format!("read after every step: {}", list(self.reads())));
         }
+        if !self.replacing.is_empty() {
+            let names = self.replacing.iter().map(String::as_str).collect();
+            tried.push(format!("called with the new code, right after the upgrade: {}", list(names)));
+        }
         add("Tried", tried);
         let mut missing = vec![];
         if !self.never_accepted().is_empty() {
@@ -354,7 +410,11 @@ impl Report {
         if !self.never_after().is_empty() {
             missing.push(format!("never accepted by both after the upgrade: {}", list(self.never_after())));
         }
-        missing.extend(self.skipped.clone());
+        let changed = |f: &&crate::contract::Function| !self.plan.old.same_interface(f, &self.plan.new);
+        let changed: Vec<_> = self.plan.old.functions.iter().filter(changed).map(|f| f.name.as_str()).collect();
+        if !changed.is_empty() {
+            missing.push(format!("no longer there, or with another interface: {}", list(changed)));
+        }
         missing.extend(self.plan.unsupported.iter().map(|(name, why)| format!("{name}: {why}")));
         if self.ended > 0 {
             missing.push(format!(
@@ -377,6 +437,9 @@ impl Report {
     pub fn markdown(&self) -> String {
         let mut out = format!("## equalport: {}\n\n", self.headline().to_lowercase());
         let _ = writeln!(out, "`{}` to `{}`\n", self.plan.old.label, self.plan.new.label);
+        for warning in self.warnings() {
+            let _ = writeln!(out, "> [!WARNING]\n> {warning}\n");
+        }
         for f in &self.findings {
             let _ = writeln!(out, "### {}\n\n```text\n{}```\n", f.title, self.story(&f.main));
             for also in &f.also {
@@ -411,16 +474,25 @@ impl Report {
             })
         };
         let side = |c: &Contract| json!({ "file": c.label, "sha256": c.sha256() });
+        let (compared, functions) = self.compared();
         let details: serde_json::Map<_, _> = self.details().into_iter().map(|(t, l)| (t, json!(l))).collect();
         json!({
             "equalport": env!("CARGO_PKG_VERSION"),
             "result": (["same", "different", "inconclusive"][self.exit_code() as usize]),
             "old": side(&self.plan.old),
             "new": side(&self.plan.new),
+            "compared": compared,
+            "functions": functions,
+            "warnings": self.warnings(),
             "findings": self.findings.iter().map(finding).collect::<Vec<_>>(),
             "details": details,
         })
     }
+}
+
+/// Whether a difference was seen while running, not only read from the interface.
+fn ran(title: &str) -> bool {
+    !title.ends_with(": removed") && !title.ends_with(": another interface")
 }
 
 fn use_colour() -> bool {
@@ -451,7 +523,7 @@ fn interface(old: &Contract, new: &Contract) -> Vec<String> {
     for f in &old.functions {
         match new.function(&f.name) {
             None => out.push(format!("removed  {}", f.signature())),
-            Some(n) if !n.same_interface(f) => {
+            Some(n) if !old.same_interface(f, new) => {
                 out.push(format!("changed  {}\n        to {}", f.signature(), n.signature()))
             }
             _ => {}
@@ -466,21 +538,5 @@ fn interface(old: &Contract, new: &Contract) -> Vec<String> {
     }
     let added = new.functions.iter().filter(|f| old.function(&f.name).is_none());
     out.extend(added.map(|f| format!("added    {}", f.signature())));
-    out
-}
-
-fn skipped(plan: &Plan) -> Vec<String> {
-    let names = |keep: &dyn Fn(&&crate::contract::Function) -> bool| {
-        plan.old.functions.iter().filter(keep).map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")
-    };
-    let changed = names(&|f| plan.new.function(&f.name).is_none_or(|n| !n.same_interface(f)));
-    let code = names(&|f| replaces_code(f));
-    let mut out = vec![];
-    if !changed.is_empty() {
-        out.push(format!("no longer there, or with another interface: {changed}"));
-    }
-    if !code.is_empty() {
-        out.push(format!("functions that replace the code: {code}"));
-    }
     out
 }

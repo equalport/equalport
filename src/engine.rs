@@ -19,7 +19,7 @@ impl Outcome {
         matches!(self, Self::Ok(_))
     }
 
-    fn label(&self) -> &str {
+    pub fn label(&self) -> &str {
         match self {
             Self::Ok(_) => "ok",
             Self::Rejected(reason) => reason,

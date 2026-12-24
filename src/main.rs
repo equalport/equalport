@@ -47,7 +47,7 @@ Options:
 People are called alice, bob, carol and dave; tokens token_a and token_b.
 
 Exit code: 0 no unexpected difference, 1 differences found, 2 could not compare.
-No difference found does not mean that the upgrade is safe.";
+Look at how many functions were compared. No difference found does not mean that the upgrade is safe.";
 
 struct Options {
     files: Vec<String>,
@@ -120,7 +120,12 @@ fn load(from: &str, network: &str) -> Result<Vec<u8>, String> {
         .output();
     let wasm = match fetched {
         Err(e) => Err(format!("fetching {from} needs the `stellar` command: {e}")),
-        Ok(f) if !f.status.success() => Err(format!("{from}: {}", String::from_utf8_lossy(&f.stderr).trim())),
+        Ok(f) if !f.status.success() => {
+            // The command can print warnings and advice around the reason.
+            let all = String::from_utf8_lossy(&f.stderr);
+            let reason = all.lines().find_map(|l| l.split_once("error: ")).map_or(all.trim(), |(_, reason)| reason);
+            Err(format!("{from}: {reason}\nThe main network needs an RPC address of your own, see the README."))
+        }
         Ok(_) => std::fs::read(&to).map_err(|e| e.to_string()),
     };
     let _ = std::fs::remove_dir_all(&directory);
@@ -151,17 +156,17 @@ fn compare(o: &Options, old: Contract, new: Contract) -> Result<Report, String> 
             text.lines().filter_map(expected_line).collect()
         }
     };
+    let started = Instant::now();
     let mut plan = Plan::new(old, new, &o.init, &o.after, expected)?;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let started = Instant::now();
-    let mut findings: Vec<Finding> = vec![];
+    let mut findings = plan.check_interface();
     let coverage = loop {
         let shared = Arc::new(plan);
         let seeds = o.seed..o.seed + o.histories;
         let (coverage, found) = survey(&Compare(shared.clone()), seeds, o.length, threads);
         for m in &found {
             let (steps, reads) = trace(&shared, &m.ops);
-            findings.push(Finding { what: m.signature.clone(), seed: m.seed, steps, reads });
+            findings.push(Finding { what: m.signature.clone(), seed: Some(m.seed), steps, reads });
         }
         plan = Arc::into_inner(shared).expect("all copies are gone");
         if found.is_empty() {
@@ -173,8 +178,12 @@ fn compare(o: &Options, old: Contract, new: Contract) -> Result<Report, String> 
             plan.seen.insert(m.signature);
         }
     };
+    let plan = Arc::new(plan);
+    let (replacing, found) = plan.check_replacing();
+    findings.extend(found);
+    let plan = Arc::into_inner(plan).expect("all copies are gone");
     let tries = Tries { histories: o.histories, length: o.length, seed: o.seed, time: started.elapsed() };
-    Ok(Report::new(plan, coverage, findings, tries))
+    Ok(Report::new(plan, coverage, replacing, findings, tries))
 }
 
 fn start() -> Result<ExitCode, String> {
