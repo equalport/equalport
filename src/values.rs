@@ -256,6 +256,33 @@ impl Pool<'_> {
                     map(fields)?
                 }
                 Some(ScSpecEntry::UdtEnumV0(_)) => number(&Type::U32, whole()?).ok_or_else(wrong)?,
+                // `"Gold"`, or `{"Limited": [5]}` for a case with values.
+                Some(ScSpecEntry::UdtUnionV0(u)) => {
+                    let empty = vec![];
+                    let (wanted, values) = match json {
+                        serde_json::Value::String(name) => (name, &empty),
+                        serde_json::Value::Object(o) if o.len() == 1 => {
+                            let (name, values) = o.iter().next().expect("one");
+                            (name, values.as_array().ok_or_else(wrong)?)
+                        }
+                        _ => return Err(wrong()),
+                    };
+                    let case = u.cases.iter().map(|c| match c {
+                        Case::VoidV0(c) => (c.name.to_utf8_string_lossy(), vec![]),
+                        Case::TupleV0(c) => (c.name.to_utf8_string_lossy(), c.type_.to_vec()),
+                    });
+                    let (name, types) = case.clone().find(|c| c.0 == *wanted).ok_or_else(|| {
+                        format!("{json} is not one of {}", case.map(|c| c.0).collect::<Vec<_>>().join(", "))
+                    })?;
+                    if types.len() != values.len() {
+                        return Err(format!("{name} needs {} values, as in {{\"{name}\": [..]}}", types.len()));
+                    }
+                    let mut items = vec![symbol(&name)?];
+                    for (t, value) in types.iter().zip(values) {
+                        items.push(self.read_json(t, value, names)?);
+                    }
+                    list(items)?
+                }
                 _ => return Err(format!("a {} can not be given as JSON yet", crate::contract::type_name(t))),
             },
             other => return Err(format!("a {} can not be given as JSON yet", crate::contract::type_name(other))),

@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::contract::{members, Contract};
-use crate::engine::{function_of, Coverage, Outcome, ENDED};
+use crate::engine::{function_of, Coverage, Outcome, ENDED, LEFT_OUT, NEEDS, NO_LONGER_NEEDS};
 use crate::upgrade::{replaces_code, Plan, Step};
 
 pub struct Finding {
@@ -100,6 +100,8 @@ pub struct Report {
     tried: BTreeMap<String, Tried>,
     /// Histories that ended early at a difference that was known.
     ended: u64,
+    /// Functions with differences that only come from the made-up network.
+    left_out: BTreeSet<String>,
     interface: Vec<String>,
     /// Functions that replace the code, and were accepted by both.
     replacing: BTreeSet<String>,
@@ -135,9 +137,10 @@ impl Report {
         }
         let interface = interface(&plan.old, &plan.new);
         let ended = coverage.iter().filter(|((kind, _), _)| kind == ENDED).map(|(_, n)| n).sum();
+        let left_out = coverage.keys().filter(|(kind, _)| kind == LEFT_OUT).map(|(_, name)| name.clone()).collect();
         let findings = group(findings, &plan.upgrade_reads);
         let met = plan.met.lock().expect("no panic while comparing").clone();
-        Self { plan, findings, met, tried, ended, interface, replacing, tries }
+        Self { plan, findings, met, tried, ended, left_out, interface, replacing, tries }
     }
 
     /// Too little worked to say anything: nothing could be read, and no call
@@ -215,7 +218,7 @@ impl Report {
         let about = |title: &String| {
             title.split(": ").next().is_some_and(|n| n != "upgrade" && n.trim_end_matches("()") == name) && ran(title)
         };
-        self.reads().contains(&name)
+        (self.reads().contains(&name) && !self.left_out.contains(name))
             || self.replacing.contains(name)
             || self.tried.get(name).is_some_and(|t| t.after > 0)
             || self.findings.iter().map(|f| &f.main.what).chain(&self.met).any(about)
@@ -403,7 +406,7 @@ impl Report {
         }
         if !self.replacing.is_empty() {
             let names = self.replacing.iter().map(String::as_str).collect();
-            tried.push(format!("called with the new code, right after the upgrade: {}", list(names)));
+            tried.push(format!("called right after the upgrade, with other code: {}", list(names)));
         }
         add("Tried", tried);
         let mut missing = vec![];
@@ -412,6 +415,10 @@ impl Report {
         }
         if !self.never_after().is_empty() {
             missing.push(format!("never accepted by both after the upgrade: {}", list(self.never_after())));
+        }
+        if !self.left_out.is_empty() {
+            let names = self.left_out.iter().map(String::as_str).collect();
+            missing.push(format!("needed a contract that is not on this made-up network: {}", list(names)));
         }
         let changed = |f: &&crate::contract::Function| !self.plan.old.same_interface(f, &self.plan.new);
         let changed: Vec<_> = self.plan.old.functions.iter().filter(changed).map(|f| f.name.as_str()).collect();
@@ -495,7 +502,7 @@ impl Report {
 
 /// Whether a difference was seen while running, not only read from the interface.
 fn ran(title: &str) -> bool {
-    !title.ends_with(": removed") && !title.ends_with(": another interface")
+    ![": removed", ": another interface", NEEDS, NO_LONGER_NEEDS].iter().any(|end| title.ends_with(end))
 }
 
 fn use_colour() -> bool {

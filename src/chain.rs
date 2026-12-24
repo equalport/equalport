@@ -18,6 +18,11 @@ pub const FIRST_LEDGER: u32 = 1_000;
 const INSTRUCTIONS: u64 = 400_000_000;
 const MEMORY: u64 = 400_000_000;
 pub const TOO_MUCH: &str = "more work than the network allows";
+/// Refusals that come from the made-up network: an address or a hash behind which
+/// there would be a contract in practice.
+pub const NOT_THERE: &str = "a call to a contract that is not on this made-up network";
+pub const NOT_IN_TOKEN: &str = "a call to a token with a function that tokens do not have";
+pub const TO_ITSELF: &str = "a call from the contract to itself";
 
 pub struct Chain {
     start: u64,
@@ -118,11 +123,23 @@ impl Chain {
         let error = events.iter().find_map(|e| {
             let ContractEventBody::V0(body) = &e.event.body;
             match &body.topics[..] {
-                [ScVal::Symbol(name), ScVal::Error(error), ..] if name.0.as_slice() == b"error" => Some(error),
+                [ScVal::Symbol(name), ScVal::Error(error), ..] if name.0.as_slice() == b"error" => {
+                    Some((error, &body.data))
+                }
                 _ => None,
             }
         });
-        match error {
+        let says = |text: &str| error.is_some_and(|(_, data)| format!("{data:?}").contains(text));
+        if says("non-existing value for contract instance") || says("Wasm does not exist") {
+            return NOT_THERE.into();
+        }
+        if says("symbol not found in slice of strs") {
+            return NOT_IN_TOKEN.into();
+        }
+        if says("re-entry is not allowed") {
+            return TO_ITSELF.into();
+        }
+        match error.map(|e| e.0) {
             Some(ScError::Budget(_)) => TOO_MUCH.into(),
             Some(ScError::Auth(_)) => "a missing signature".into(),
             Some(ScError::WasmVm(ScErrorCode::InvalidAction)) => "a crash".into(),

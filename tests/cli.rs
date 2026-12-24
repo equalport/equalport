@@ -153,6 +153,25 @@ fn a_constructor_that_never_ends_is_stopped() {
     assert!(text.contains("more work than the network allows"), "{text}");
 }
 
+/// The admin is made up, so there is no contract behind that address. That the new
+/// version calls it is news, that the call fails is not.
+#[test]
+fn a_contract_that_is_not_there_is_no_crash() {
+    let init = ["--init", r#"{"admin": "alice", "kind": {"Limited": [5]}}"#];
+    let files = [bank("current"), bank("audited")];
+    let (code, text) = equalport(&[&files[0], &files[1], init[0], init[1]]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("1 difference found, 4 of 5 functions compared"), "{text}");
+    assert!(text.contains("1) deposit: now needs another contract"), "{text}");
+    let (code, text) = equalport(&[&files[0], &files[1], "--init", r#"{"admin": "token_a"}"#]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("a call to a token with a function that tokens do not have"), "{text}");
+    // The new version refuses its own code, and that is no difference either.
+    assert!(text.contains("right after the upgrade, with other code: upgrade"), "{text}");
+    let (code, text) = equalport(&[&files[1], &files[1], init[0], init[1], "--histories", "20"]);
+    assert_eq!(code, 0, "{text}");
+}
+
 #[test]
 fn a_file_for_a_later_protocol_is_explained() {
     let mut wasm = std::fs::read(bank("same")).unwrap();

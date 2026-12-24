@@ -1,6 +1,6 @@
 [package]
 name = "equalport"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.91"
 description = "Shows what an upgrade changes in the behaviour of a Soroban smart contract"

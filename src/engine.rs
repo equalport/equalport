@@ -47,6 +47,10 @@ pub trait Spec: Sync {
 
     fn news(&self, signature: &str) -> News;
 
+    /// Whether this refusal only comes from the made-up network. All it says is
+    /// that the operation, or the read without one, needs another contract.
+    fn made_up(&self, op: Option<&Self::Op>, reason: &str) -> bool;
+
     /// Stands in for an operation that only matters because it takes time.
     fn idle(&self) -> Self::Op;
 }
@@ -64,6 +68,16 @@ pub enum News {
 
 /// Counts histories that ended at a known difference, in [`Coverage`].
 pub const ENDED: &str = "(ended)";
+
+/// Counts differences with a refusal that says nothing, see [`Spec::made_up`].
+pub const LEFT_OUT: &str = "(left out)";
+
+/// What a difference says when only one version needs a contract that is not there.
+pub const NEEDS: &str = "now needs another contract";
+pub const NO_LONGER_NEEDS: &str = "no longer needs another contract";
+
+/// How the value of a read that was refused starts.
+pub const REFUSED: &str = "refused: ";
 
 /// How often each kind of operation ended in each outcome on the old side.
 pub type Coverage = BTreeMap<(String, String), u64>;
@@ -85,8 +99,14 @@ fn compare<S: Spec>(spec: &S, ops: &[S::Op], coverage: &mut Coverage) -> Option<
         let kind = spec.kind(op);
         let (a, b) = (old.apply(op), new.apply(op));
         *coverage.entry((kind.to_string(), a.label().to_string())).or_default() += 1;
-        if a != b {
+        let made_up = [&a, &b].map(|o| matches!(o, Outcome::Rejected(why) if spec.made_up(Some(op), why)));
+        if a != b && made_up != [false, false] {
+            *coverage.entry((LEFT_OUT.into(), kind.to_string())).or_default() += 1;
+        }
+        if a != b && (a.is_ok() || b.is_ok() || made_up == [false, false]) {
             let signature = match (&a, &b) {
+                (Outcome::Ok(_), _) if made_up[1] => format!("{kind}: {NEEDS}"),
+                (_, Outcome::Ok(_)) if made_up[0] => format!("{kind}: {NO_LONGER_NEEDS}"),
                 (Outcome::Ok(x), Outcome::Ok(y)) => {
                     format!("{kind}: different {}", spec.accepted_difference(x, y))
                 }
@@ -100,7 +120,28 @@ fn compare<S: Spec>(spec: &S, ops: &[S::Op], coverage: &mut Coverage) -> Option<
                 News::Expected => {}
             }
         }
-        let mut changed = changed(&old.state(), &new.state());
+        let (a, b) = (old.state(), new.state());
+        let unknown = |value: &String| value.strip_prefix(REFUSED).is_some_and(|why| spec.made_up(None, why));
+        let mut changed = vec![];
+        for (name, [x, y]) in differences(&a, &b) {
+            if x.is_some_and(unknown) || y.is_some_and(unknown) {
+                *coverage.entry((LEFT_OUT.into(), name.clone())).or_default() += 1;
+            }
+            let signature = match (x, y) {
+                (Some(x), Some(y)) if unknown(y) && !x.starts_with(REFUSED) => format!("{name}: {NEEDS}"),
+                (Some(x), Some(y)) if unknown(x) && !y.starts_with(REFUSED) => format!("{name}: {NO_LONGER_NEEDS}"),
+                (x, y) if x.is_some_and(unknown) || y.is_some_and(unknown) => continue,
+                _ => {
+                    if !changed.contains(&name) {
+                        changed.push(name);
+                    }
+                    continue;
+                }
+            };
+            if let News::New = spec.news(&signature) {
+                return Some((i, signature));
+            }
+        }
         changed.retain(|name| !ignored.contains(name));
         if !changed.is_empty() {
             let signature = format!("{kind}: different {}", changed.join(", "));
@@ -119,17 +160,12 @@ fn ended(coverage: &mut Coverage, signature: String) -> Option<(usize, String)> 
     None
 }
 
-/// Names of the reads that differ. `balance(alice)` and `balance(bob)` are the
-/// same kind of difference.
-fn changed(a: &State, b: &State) -> Vec<String> {
-    let mut names: Vec<String> = vec![];
-    for key in a.keys().chain(b.keys().filter(|k| !a.contains_key(*k))) {
-        let name = function_of(key);
-        if a.get(key) != b.get(key) && !names.iter().any(|n| n == name) {
-            names.push(name.into());
-        }
-    }
-    names
+/// The reads that differ, by name, with both values. `balance(alice)` and
+/// `balance(bob)` have the same name.
+fn differences<'a>(a: &'a State, b: &'a State) -> Vec<(String, [Option<&'a String>; 2])> {
+    let keys = a.keys().chain(b.keys().filter(|k| !a.contains_key(*k)));
+    let rows = keys.map(|key| (function_of(key).to_string(), [a.get(key), b.get(key)]));
+    rows.filter(|(_, [x, y])| x != y).collect()
 }
 
 /// `balance` in `balance(alice)`.
@@ -254,6 +290,9 @@ mod tests {
         }
         fn news(&self, signature: &str) -> News {
             if signature == self.known { News::Reported } else { News::New }
+        }
+        fn made_up(&self, _: Option<&u64>, _: &str) -> bool {
+            false
         }
         fn idle(&self) -> u64 {
             0

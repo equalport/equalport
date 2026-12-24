@@ -69,7 +69,7 @@ and signs a statement about it. You can check a file with the
 Or build it yourself with [Rust](https://rustup.rs) 1.91 or newer, which takes a few minutes:
 
 ```sh
-cargo install --locked --git https://github.com/equalport/equalport --tag v0.1.1
+cargo install --locked --git https://github.com/equalport/equalport --tag v0.1.2
 ```
 
 The examples below assume that `equalport` is on your `PATH`.
@@ -143,7 +143,7 @@ jobs:
       - uses: stellar/stellar-cli@91ab0ef30cfe5c01264433970f496d54fac70b7a # v30.1.0
       - run: (cd old && stellar contract build --out-dir ../old-wasm)
       - run: (cd new && stellar contract build --out-dir ../new-wasm)
-      - uses: equalport/equalport@v0.1.1
+      - uses: equalport/equalport@v0.1.2
         with:
           old: old-wasm/my_contract.wasm
           new: new-wasm/my_contract.wasm
@@ -180,7 +180,7 @@ OpenZeppelin has written migrations for them.
   could not be compared without `--init`. The two misses led to fixes, so the 9 of 11 is
   from before those.
 - 34 upgrades that really happened on the main network in one week of December 2026: it
-  could compare 33, and in those 808 of the 1098 functions. The teams were not asked
+  gave a result for 33, with 808 of their 1098 functions compared. The teams were not asked
   whether they meant what it reported.
 - 28 mistakes planted in a small token: 27 found. The one it missed is that balances are
   no longer kept alive. 4 rewrites that change nothing: no alarm. These mistakes were
@@ -212,9 +212,12 @@ No difference found is **not** proof that an upgrade is safe. This is not an aud
 - A function that was removed or got another interface is reported, but not run. Added ones
   are only listed.
 - Functions that replace the code, such as `upgrade`, are only called right after the upgrade,
-  to compare who has to sign. When that does not work, a warning says so.
+  with the code of another small contract, to compare who has to sign. When that does not
+  work, a warning says so.
 - Where your contract expects another contract, such as a price feed, it may get the address
-  of a person. A difference that follows from that can not happen in practice.
+  of a person. Such a call fails on both sides and is listed under "Not compared". When only
+  one version makes that call, the report says "now needs another contract", and what the
+  function does after it stays unknown.
 - It knows protocol 30 of the network and older.
 
 ## Other tools

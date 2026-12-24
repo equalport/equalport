@@ -166,7 +166,7 @@ impl Contract {
         let number = reason.strip_prefix("error #").and_then(|n| n.parse().ok());
         match number.and_then(|n: u32| self.errors.get(&n)) {
             Some(names) => format!("{reason} ({})", names.join(" or ")),
-            None if number.is_some() => format!("{reason} (not from this contract, so from one it calls)"),
+            None if number.is_some() => format!("{reason} (not in the error list of this contract)"),
             None => reason.into(),
         }
     }

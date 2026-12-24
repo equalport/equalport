@@ -9,6 +9,8 @@ crate-type = ["cdylib"]
 doctest = false
 
 [features]
+audited = ["current"]
+current = []
 endless = []
 no_withdraw = []
 open_upgrade = []

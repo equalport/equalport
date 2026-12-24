@@ -1,16 +1,19 @@
 Shows what an upgrade changes in the behaviour of your Soroban contract, before you upgrade.
 
-If you used 0.1.0, please compare again. It could say "no unexpected difference" when it had
-skipped the functions that mattered. What changed:
+This version raises fewer false alarms. 0.1.1 was run on 20 upgrades from the main network, and
+3 of the 27 differences it reported came from the values equalport makes up, not from the
+contract. What changed:
 
-- Functions that return `Result<(), E>` are compared again when the old version was built with
-  soroban-sdk 23 or older and the new one with a later one. 0.1.0 left them out.
-- A function that was removed, or got another interface, is now a difference (exit code 1). Put
-  its title in the `--expect` file if you meant it.
-- It checks who may call the function that replaces the code, such as `upgrade`.
-- The first line always says how many functions were compared, and a warning follows when that is
-  less than half.
-- A constructor that never ends is stopped, and a file for a later protocol is explained.
+- A call that fails because the other contract does not exist here is no longer reported as a
+  crash. When only the new version makes such a call, you see "now needs another contract".
+- `upgrade` gets the code of another contract. Some contracts refuse the code they already have,
+  and that looked like a difference.
+- A list in the constructor no longer holds the same item twice, unless nothing else works.
+- `--init` takes enums: `"Open"` or `{"Limited": [5]}`.
+- Functions like `upgrade_delay` and `initialize` are no longer taken for functions that replace
+  the code.
+
+If you used 0.1.0, compare again. It could skip the functions that mattered.
 
 | Your computer | Download |
 | --- | --- |

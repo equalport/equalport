@@ -19,7 +19,7 @@ inputs:
     default: "300"
   version:
     description: Release of equalport to use
-    default: "v0.1.1"
+    default: "v0.1.2"
 outputs:
   result:
     description: same (no unexpected difference), different, or failed (it could not compare)
@@ -43,7 +43,7 @@ runs:
         VERSION: ${{ inputs.version }}
       run: |
         if [[ "$OLD" == -* || "$NEW" == -* ]]; then echo "::error::old and new are files, not options"; exit 2; fi
-        if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::version looks like v0.1.1"; exit 2; fi
+        if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::version looks like v0.1.2"; exit 2; fi
         case "$RUNNER_OS-$RUNNER_ARCH" in
           Linux-X64) file=equalport-x86_64-unknown-linux-gnu.tar.gz ;;
           Linux-ARM64) file=equalport-aarch64-unknown-linux-gnu.tar.gz ;;

@@ -16,9 +16,9 @@ use soroban_sdk::{
     Address, BytesN, ContractExecutable, TryFromVal, TryIntoVal, Val, Vec as HostVec,
 };
 
-use crate::chain::{Chain, Failure, Receipt, TOO_MUCH};
+use crate::chain::{Chain, Failure, Receipt, NOT_IN_TOKEN, NOT_THERE, TOO_MUCH, TO_ITSELF};
 use crate::contract::{Contract, Function};
-use crate::engine::{function_of, News, Outcome, Side, Spec, State};
+use crate::engine::{function_of, News, Outcome, Side, Spec, State, REFUSED};
 use crate::report::Finding;
 use crate::rng::Rng;
 use crate::values::{names_a_token, number, numbers, shape, show, symbols, times, Names, Pool, START};
@@ -33,13 +33,30 @@ const STARTS: usize = 24;
 const STARTS_USED: usize = 3;
 /// Reads after every step, for all functions together.
 const READS: usize = 400;
-/// Calls to a function that replaces the code.
+/// Calls to a function that replaces the code, and the code they put there.
 const REPLACING: u64 = 30;
+const OTHER: &[u8] = include_bytes!("../demo/vault_v1.wasm");
+/// The contract that is compared.
+const ITSELF: &str = "this_contract";
 
-/// Functions that replace the code. Random arguments make no sense for them.
+/// Functions that replace the code. Random arguments make no sense for them. They
+/// need the hash of the new code, which `upgrade_delay` does not.
 pub fn replaces_code(f: &Function) -> bool {
-    f.name.starts_with("upgrade") || f.name.starts_with("update_contract") || f.inputs.iter().any(|i| i.0.contains("wasm"))
+    let named = f.name.starts_with("upgrade") || f.name.starts_with("update_contract");
+    let hash = f.inputs.iter().any(|i| is_hash(&i.1));
+    f.name == "upgrade" || (hash && !starts(&f.name) && (named || f.inputs.iter().any(|i| i.0.contains("wasm"))))
 }
+
+fn is_hash(t: &Type) -> bool {
+    matches!(t, Type::BytesN(b) if b.n == 32)
+}
+
+/// Whether a function with this name is the first call of a contract without a
+/// constructor.
+fn starts(name: &str) -> bool {
+    FIRST.contains(&name)
+}
+const FIRST: [&str; 3] = ["initialize", "init", "__init"];
 
 /// How titles name a function. `upgrade: different cap` is about what the upgrade
 /// itself changed, and `upgrade(): removed` about a function with that name.
@@ -162,7 +179,7 @@ impl World {
         let people = self.chain.accounts.iter().map(address).zip(PEOPLE);
         let tokens = self.tokens.iter().map(address).zip(TOKENS);
         let mut names: Names = people.chain(tokens).map(|(a, n)| (a, n.to_string())).collect();
-        names.push((address(&self.id), "this_contract".into()));
+        names.push((address(&self.id), ITSELF.into()));
         names
     }
 
@@ -222,9 +239,8 @@ fn find_start(
     given: &serde_json::Value,
     names: &Names,
 ) -> Result<Vec<Start>, String> {
-    let first = ["initialize", "init", "__init"];
     let constructor = old.function("__constructor");
-    let Some(f) = constructor.or_else(|| first.iter().find_map(|n| old.function(n))) else {
+    let Some(f) = constructor.or_else(|| FIRST.iter().find_map(|n| old.function(n))) else {
         return match given.as_object() {
             Some(o) if o.is_empty() => Ok(vec![Start::default()]),
             _ => Err("--init: the old version has no constructor and no initialize function".into()),
@@ -253,6 +269,13 @@ fn find_start(
                 }
                 None => pool.any_or_token(&mut rng, t, name).map_err(|e| format!("{}: {name}: {e}", f.name))?,
             });
+        }
+        // Nobody starts with the same owner twice, but later it is worth a try.
+        let twice = |((name, t), arg): (&(String, Type), &ScVal)| {
+            given.get(name).is_none() && matches!(t, Type::Vec(_)) && repeats(arg)
+        };
+        if attempt < 200 && f.inputs.iter().zip(&args).any(twice) {
+            continue;
         }
         let made = call(&f.name, args.clone(), names);
         let start = match constructor {
@@ -284,6 +307,12 @@ fn find_start(
     ))
 }
 
+/// Whether a list has the same item twice.
+fn repeats(list: &ScVal) -> bool {
+    let ScVal::Vec(Some(items)) = list else { return false };
+    items.iter().enumerate().any(|(i, item)| items[..i].contains(item))
+}
+
 fn pool<'a>(contract: &'a Contract, names: &Names, symbols: &[String]) -> Pool<'a> {
     let pick = |wanted: &[&str]| {
         names.iter().filter(|(_, n)| wanted.contains(&n.as_str())).map(|(a, _)| a.clone()).collect::<Vec<_>>()
@@ -292,7 +321,7 @@ fn pool<'a>(contract: &'a Contract, names: &Names, symbols: &[String]) -> Pool<'
         types: &contract.types,
         accounts: pick(&PEOPLE),
         tokens: pick(&TOKENS),
-        contract: pick(&["this_contract"]).pop(),
+        contract: pick(&[ITSELF]).pop(),
         symbols: symbols.to_vec(),
         favourites: vec![],
         depth: Default::default(),
@@ -467,14 +496,14 @@ impl Plan {
     }
 
     /// Calls the functions that replace the code on both sides, right after the
-    /// upgrade, with code that exists. In a history they would replace the
-    /// versions that are compared. Returns which ones were accepted by both, and
+    /// upgrade, with other code that exists. With the code of the new version one
+    /// side could say that it already has it. In a history these functions would
+    /// replace the versions that are compared. Returns which ones were accepted by both, and
     /// the differences.
     pub fn check_replacing(self: &Arc<Self>) -> (BTreeSet<String>, Vec<Finding>) {
         let (mut accepted, mut findings) = (BTreeSet::new(), vec![]);
         let pool = pool(&self.old, &self.names, &self.symbols);
-        let hash = ScVal::Bytes(ScBytes(Sha256::digest(&self.new.wasm).to_vec().try_into().expect("32 bytes")));
-        let is_hash = |t: &Type| matches!(t, Type::BytesN(b) if b.n == 32);
+        let hash = ScVal::Bytes(ScBytes(Sha256::digest(OTHER).to_vec().try_into().expect("32 bytes")));
         for f in &self.old.functions {
             if !replaces_code(f) || !self.old.same_interface(f, &self.new) || !f.inputs.iter().any(|i| is_hash(&i.1)) {
                 continue;
@@ -497,7 +526,7 @@ impl Plan {
                 let mut steps = vec![];
                 for op in &ops {
                     let outcomes = sides.each_mut().map(|side| {
-                        side.upload();
+                        side.upload(OTHER);
                         side.apply(op)
                     });
                     steps.push(Step { op: format!("{op:?}"), outcomes });
@@ -512,6 +541,7 @@ impl Plan {
                         format!("different {}", accepted_difference(a, b))
                     }
                     (Outcome::Rejected(_), Outcome::Rejected(_)) => continue,
+                    (Outcome::Rejected(why), _) | (_, Outcome::Rejected(why)) if made_up(why) => continue,
                     _ => format!("old {}, new {}", old.label(), new.label()),
                 };
                 let what = format!("{}: {what}", titled(f));
@@ -562,11 +592,11 @@ pub struct Running {
 }
 
 impl Running {
-    /// Puts the code of the new version on the network.
-    fn upload(&self) -> BytesN<32> {
+    /// Puts code on the network.
+    fn upload(&self, wasm: &[u8]) -> BytesN<32> {
         let env = &self.world.chain.env;
         env.cost_estimate().budget().reset_unlimited();
-        env.deployer().upload_contract_wasm(soroban_sdk::Bytes::from_slice(env, &self.plan.new.wasm))
+        env.deployer().upload_contract_wasm(soroban_sdk::Bytes::from_slice(env, wasm))
     }
 
     fn upgrade(&mut self) -> Outcome {
@@ -574,7 +604,7 @@ impl Running {
         if !self.new {
             return Outcome::Ok(vec![]);
         }
-        let hash = self.upload();
+        let hash = self.upload(&self.plan.new.wasm);
         let env = &self.world.chain.env;
         env.as_contract(&self.world.id, || env.deployer().update_current_contract(ContractExecutable::Wasm(hash)));
         for call in &self.plan.after {
@@ -696,19 +726,29 @@ impl Side<Op> for Running {
                     state.insert(format!("{} besides its value", read.text), parts.join("; "));
                     show(&receipt.value, &self.plan.names)
                 }
-                Err(e) => format!("refused: {}", reason(&e)),
+                Err(e) => {
+                    let value = format!("{REFUSED}{}", reason(&e));
+                    if made_up(&reason(&e)) {
+                        state.insert(format!("{} besides its value", read.text), value.clone());
+                    }
+                    value
+                }
             };
             state.insert(read.text.clone(), value);
         }
         for (token, name) in self.world.tokens.iter().zip(TOKENS) {
             let people = self.world.chain.accounts.iter().zip(PEOPLE);
-            for (holder, who) in people.chain([(&self.world.id, "this_contract")]) {
+            for (holder, who) in people.chain([(&self.world.id, ITSELF)]) {
                 let balance = self.world.chain.balance(token, holder);
                 state.insert(format!("{name} held({who})"), balance.to_string());
             }
         }
         state
     }
+}
+
+fn made_up(reason: &str) -> bool {
+    reason == NOT_THERE || reason == NOT_IN_TOKEN
 }
 
 /// Which parts of a receipt differ.
@@ -834,6 +874,13 @@ impl Spec for Compare {
         self.0.news(signature)
     }
 
+    fn made_up(&self, op: Option<&Op>, reason: &str) -> bool {
+        // A contract that calls itself by mistake is worth a report. One that got its
+        // own address where it needs another contract is not.
+        let itself = |call: &Call| call.text.contains(ITSELF);
+        made_up(reason) || (reason == TO_ITSELF && matches!(op, Some(Op::Call(call)) if itself(call)))
+    }
+
     fn idle(&self) -> Op {
         Op::Wait(5)
     }
@@ -869,7 +916,12 @@ pub fn trace(plan: &Arc<Plan>, ops: &[Op]) -> (Vec<Step>, Vec<[String; 3]>) {
         let keys: BTreeSet<_> = old.keys().chain(new.keys()).collect();
         let get = |s: &State, key: &String| s.get(key).cloned().unwrap_or("nothing".into());
         let rows = keys.iter().map(|key| [key.to_string(), get(&old, key), get(&new, key)]);
-        rows.filter(|[_, o, n]| o != n).collect()
+        let unknown = |v: &String| v.strip_prefix(REFUSED).is_some_and(made_up);
+        let refused = |v: &String| v.starts_with(REFUSED);
+        let left_out = |[read, o, n]: &[String; 3]| {
+            (unknown(o) || unknown(n)) && (read.ends_with(" besides its value") || (refused(o) && refused(n)))
+        };
+        rows.filter(|r| r[1] != r[2] && !left_out(r)).collect()
     };
     let (mut steps, mut before, mut waited) = (vec![], BTreeSet::new(), 0);
     for (i, op) in ops.iter().enumerate() {
