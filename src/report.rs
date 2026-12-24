@@ -183,7 +183,7 @@ impl Report {
             let few = if compared == 0 { "None".into() } else { format!("Only {compared}") };
             out.push(format!("{few} of the {all} functions were compared. This says little about the others."));
         }
-        let code: Vec<_> = self.replacing_code().into_iter().filter(|f| !self.replacing.contains(*f)).collect();
+        let code: Vec<_> = self.replacing_code().into_iter().filter(|f| !self.did_compare(f)).collect();
         if !code.is_empty() {
             let code = code.join(", ");
             out.push(format!("Not compared, because it replaces the code: {code}. Check yourself who may call it."));
@@ -205,17 +205,20 @@ impl Report {
     /// Functions of the old version that did something on both sides after the
     /// upgrade or behaved differently there, and all of them.
     fn compared(&self) -> (usize, usize) {
-        let reads = self.reads();
-        let titles = || self.findings.iter().map(|f| &f.main.what).chain(&self.met).filter(|t| ran(t));
-        let compared = |name: &str| {
-            reads.contains(&name)
-                || self.replacing.contains(name)
-                || self.tried.get(name).is_some_and(|t| t.after > 0)
-                || titles().any(|t| t.split(": ").next().is_some_and(|n| n != "upgrade" && n.trim_end_matches("()") == name))
-        };
         let all = self.plan.old.functions.iter().map(|f| f.name.as_str());
         let all: Vec<_> = all.filter(|n| *n != "__constructor" && !self.only_starts(n)).collect();
-        (all.iter().filter(|n| compared(n)).count(), all.len())
+        (all.iter().filter(|n| self.did_compare(n)).count(), all.len())
+    }
+
+    fn did_compare(&self, name: &str) -> bool {
+        // `upgrade: ...` is about the upgrade itself, not about a function.
+        let about = |title: &String| {
+            title.split(": ").next().is_some_and(|n| n != "upgrade" && n.trim_end_matches("()") == name) && ran(title)
+        };
+        self.reads().contains(&name)
+            || self.replacing.contains(name)
+            || self.tried.get(name).is_some_and(|t| t.after > 0)
+            || self.findings.iter().map(|f| &f.main.what).chain(&self.met).any(about)
     }
 
     /// An `initialize` that is refused a second time, as it should be.

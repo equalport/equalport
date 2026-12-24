@@ -178,6 +178,9 @@ OpenZeppelin has written migrations for them.
   with 6 good and 12 bad upgrades, without seeing how equalport works. It found 9 of
   the 11 mistakes that turned out to be real, and raised no false alarm. It could not
   compare one contract without `--init`. We then improved it on the two it missed.
+- 34 upgrades that really happened on the main network in one week of December 2026: it
+  could compare 33, and in those 808 of the 1098 functions. We did not ask the teams
+  whether they meant what it reported.
 - 28 mistakes planted in a small token: 27 found. The one it missed is that balances are
   no longer kept alive. 4 rewrites that change nothing: no alarm. We chose these
   ourselves.
@@ -185,7 +188,8 @@ OpenZeppelin has written migrations for them.
 `tools/openzeppelin.sh` and `tools/mutants.py` repeat the first two and the last. The
 trial was one run on contracts written by an AI, so do not read it as a rate for yours.
 
-A run takes between a second and a minute on a machine with 4 cores.
+A run takes between a second and a minute on a machine with 4 cores, and up to three minutes
+for a very large contract.
 
 ## What it does not do
 
